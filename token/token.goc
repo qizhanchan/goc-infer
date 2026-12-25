@@ -1,0 +1,394 @@
+// Package token turns text into tokens and back: byte-level BPE as GPT-2
+// introduced it, with the splitting patterns of the models it is used for.
+package token
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"unicode"
+
+	"github.com/qizhanchan/goc-infer/gguf"
+)
+
+type pattern int
+
+const (
+	qwen2 pattern = iota
+	o200k
+)
+
+// A Tokenizer is a vocabulary with its merges.
+type Tokenizer struct {
+	pieces   Vec[string] // the bytes of each token
+	ids      map[string]int32
+	ranks    map[uint64]int32 // of the pair (a, b) of token ids
+	special  map[string]int32
+	starts   Vec[string] // special tokens, longest first
+	pat      pattern
+	whole    bool // a word that is a token is not merged
+	BOS      int32
+	AddBOS   bool
+	ends     map[int32]bool
+	control  map[int32]bool
+}
+
+// GPT-2 writes bytes as visible characters; table says which.
+func byteRunes() [256]rune {
+	var t [256]rune
+	n := rune(0)
+	for b := range 256 {
+		r := rune(b)
+		if (r >= '!' && r <= '~') || (r >= 0xa1 && r <= 0xac) || (r >= 0xae && r <= 0xff) {
+			t[b] = r
+		} else {
+			t[b] = 256 + n
+			n++
+		}
+	}
+	return t
+}
+
+// New reads the tokenizer of a model file.
+func New(f *const gguf.File) (Tokenizer, error) {
+	if m := f.Str("tokenizer.ggml.model"); m != "gpt2" {
+		return _, fmt.Errorf("token: tokenizer model %q is not supported", m)
+	}
+	t := Tokenizer{BOS: -1}
+	switch p := f.Str("tokenizer.ggml.pre"); p {
+	case "qwen2":
+		t.pat = qwen2
+	case "llama4", "gpt-4o":
+		t.pat = o200k
+	default:
+		return _, fmt.Errorf("token: splitting pattern %q is not supported", p)
+	}
+	toks := &f.Meta["tokenizer.ggml.tokens"]
+	types := &f.Meta["tokenizer.ggml.token_type"]
+	merges := &f.Meta["tokenizer.ggml.merges"]
+	if toks == nil || types == nil || merges == nil || len(types.Nums) != len(toks.Strs) {
+		return _, errors.New("token: the model has no vocabulary")
+	}
+	back := map[rune]byte{}
+	for b, r := range byteRunes() {
+		back[r] = byte(b)
+	}
+	names := map[string]int32{}
+	for i, s := range toks.Strs {
+		id := int32(i)
+		if ty := types.Nums[i]; ty == 3 || ty == 4 {
+			t.special[s] = id
+			t.starts = append(t.starts, s)
+			t.pieces = append(t.pieces, s)
+			if ty == 3 {
+				t.control[id] = true
+			}
+			switch s {
+			case "<|im_end|>", "<|endoftext|>", "<|eot|>", "<|end_of_text|>":
+				t.ends[id] = true
+			}
+			continue
+		}
+		b := Vec[byte]{}
+		for _, r := range s {
+			c, ok := back[r]
+			if !ok {
+				b = Vec[byte](s)
+				break
+			}
+			b = append(b, c)
+		}
+		p := string(b)
+		t.pieces = append(t.pieces, p)
+		names[s] = id
+		if types.Nums[i] == 1 {
+			t.ids[p] = id
+		}
+	}
+	slices.SortFunc(t.starts[:], func(a string, b string) int { return len(b) - len(a) })
+	for i, m := range merges.Strs {
+		sp := strings.IndexByte(m, ' ')
+		if sp < 0 {
+			return _, errors.New("token: a merge is not a pair")
+		}
+		a, ok1 := names[m[:sp]]
+		b, ok2 := names[m[sp+1:]]
+		if ok1 && ok2 {
+			key := uint64(uint32(a))<<32 | uint64(uint32(b))
+			if &t.ranks[key] == nil {
+				t.ranks[key] = int32(i)
+			}
+		}
+	}
+	t.whole = f.Int("goc.tokenizer.ignore_merges", 0) != 0
+	t.BOS = int32(f.Int("tokenizer.ggml.bos_token_id", -1))
+	t.AddBOS = f.Int("tokenizer.ggml.add_bos_token", 0) != 0
+	if e := f.Int("tokenizer.ggml.eos_token_id", -1); e >= 0 {
+		t.ends[int32(e)] = true
+	}
+	return t, nil
+}
+
+// End says whether a token ends a reply.
+func (t *const Tokenizer) End(id int32) bool { return t.ends[id] }
+
+// Special gives the id of a special token, or -1.
+func (t *const Tokenizer) Special(s string) int32 {
+	if p := &t.special[s]; p != nil {
+		return *p
+	}
+	return -1
+}
+
+// Piece gives the bytes of a token. Tokens may end inside a character.
+func (t *const Tokenizer) Piece(id int32) string {
+	if id < 0 || int(id) >= len(t.pieces) {
+		return ""
+	}
+	return t.pieces[id]
+}
+
+func (t *const Tokenizer) Decode(ids []const int32) string {
+	var b strings.Builder
+	for _, id := range ids {
+		b.WriteString(t.Piece(id))
+	}
+	return b.String()
+}
+
+func newline(r rune) bool { return r == '\r' || r == '\n' }
+func letter(r rune) bool  { return unicode.IsLetter(r) }
+func number(r rune) bool  { return unicode.IsNumber(r) }
+
+func contraction(r []const rune) int {
+	if len(r) < 2 || r[0] != '\'' {
+		return 0
+	}
+	a := unicode.ToLower(r[1])
+	if len(r) > 2 {
+		b := unicode.ToLower(r[2])
+		if (a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l') {
+			return 3
+		}
+	}
+	// (?i) folds the long s too
+	if a == 's' || a == 't' || a == 'm' || a == 'd' || a == 0x17f {
+		return 2
+	}
+	return 0
+}
+
+// upper and lower are the classes of o200k's words: letters of other scripts,
+// modifiers and marks are in both.
+func both(r rune) bool { return unicode.In(r, unicode.Lm, unicode.Lo, unicode.M) }
+func upper(r rune) bool {
+	if r < 128 {
+		return r >= 'A' && r <= 'Z'
+	}
+	return unicode.In(r, unicode.Lu, unicode.Lt) || both(r)
+}
+func lower(r rune) bool {
+	if r < 128 {
+		return r >= 'a' && r <= 'z'
+	}
+	return unicode.Is(unicode.Ll, r) || both(r)
+}
+
+// wordO200k matches the two word patterns at the start of r.
+func wordO200k(r []const rune) int {
+	// [^\r\n\p{L}\p{N}]? is greedy but gives its rune back when nothing matches after it.
+	for skip := 1; skip >= 0; skip-- {
+		if skip == 1 && (newline(r[0]) || letter(r[0]) || number(r[0])) {
+			continue
+		}
+		u := skip
+		for u < len(r) && upper(r[u]) {
+			u++
+		}
+		// upper* lower+: give uppers back until a lower follows.
+		for i := u; i >= skip; i-- {
+			if i < len(r) && lower(r[i]) {
+				e := i
+				for e < len(r) && lower(r[e]) {
+					e++
+				}
+				return e + contraction(r[e:])
+			}
+		}
+	}
+	for skip := 1; skip >= 0; skip-- {
+		if skip == 1 && (newline(r[0]) || letter(r[0]) || number(r[0])) {
+			continue
+		}
+		u := skip
+		for u < len(r) && upper(r[u]) {
+			u++
+		}
+		if u > skip {
+			for u < len(r) && lower(r[u]) {
+				u++
+			}
+			return u + contraction(r[u:])
+		}
+	}
+	return 0
+}
+
+// next gives the length of the first word of r, which is not empty.
+func (t *const Tokenizer) next(r []const rune) int {
+	if t.pat == o200k {
+		if n := wordO200k(r); n > 0 {
+			return n
+		}
+	} else {
+		if n := contraction(r); n > 0 {
+			return n
+		}
+		i := 0
+		if !newline(r[0]) && !letter(r[0]) && !number(r[0]) {
+			i = 1
+		}
+		if i < len(r) && letter(r[i]) {
+			for i < len(r) && letter(r[i]) {
+				i++
+			}
+			return i
+		}
+	}
+	if number(r[0]) {
+		n := 1
+		for t.pat == o200k && n < 3 && n < len(r) && number(r[n]) {
+			n++
+		}
+		return n
+	}
+	other := func(c rune) bool { return !unicode.IsSpace(c) && !letter(c) && !number(c) }
+	i := 0
+	if r[0] == ' ' {
+		i = 1
+	}
+	if i < len(r) && other(r[i]) {
+		for i < len(r) && other(r[i]) {
+			i++
+		}
+		for i < len(r) && (newline(r[i]) || (t.pat == o200k && r[i] == '/')) {
+			i++
+		}
+		return i
+	}
+	// \s*[\r\n]+ | \s+(?!\S) | \s+
+	s, last := 0, 0
+	for s < len(r) && unicode.IsSpace(r[s]) {
+		s++
+		if newline(r[s-1]) {
+			last = s
+		}
+	}
+	if last > 0 {
+		return last
+	}
+	if s > 1 && s < len(r) {
+		return s - 1
+	}
+	return max(1, s)
+}
+
+type part struct {
+	id   int32
+	next int32 // -1 after the last
+	size int32 // in bytes
+}
+
+// word appends the tokens of a word's bytes.
+func (t *const Tokenizer) word(s string, out *Vec[int32]) error {
+	if t.whole || len(s) == 1 {
+		if p := &t.ids[s]; p != nil {
+			*out = append(*out, *p)
+			return nil
+		}
+	}
+	ps := Vec[part]{}
+	for i := range len(s) {
+		p := &t.ids[s[i:i+1]]
+		if p == nil {
+			return fmt.Errorf("token: byte %d is not in the vocabulary", s[i])
+		}
+		ps = append(ps, part{id: *p, next: int32(i + 1), size: 1})
+	}
+	ps[len(ps)-1].next = -1
+	// Words are short: the best pair is looked for each time.
+	for {
+		best, at := int32(0x7fffffff), int32(-1)
+		for i := int32(0); i >= 0 && ps[i].next >= 0; i = ps[i].next {
+			key := uint64(uint32(ps[i].id))<<32 | uint64(uint32(ps[ps[i].next].id))
+			if r := &t.ranks[key]; r != nil && *r < best {
+				best, at = *r, i
+			}
+		}
+		if at < 0 {
+			break
+		}
+		n := ps[at].next
+		size := ps[at].size + ps[n].size
+		id := &t.ids[s[int(at):int(at+size)]]
+		if id == nil {
+			return errors.New("token: a merge makes no token")
+		}
+		ps[at].id = *id
+		ps[at].size = size
+		ps[at].next = ps[n].next
+	}
+	for i := int32(0); i >= 0; i = ps[i].next {
+		*out = append(*out, ps[i].id)
+	}
+	return nil
+}
+
+func (t *const Tokenizer) plain(s string, out *Vec[int32]) error {
+	rs := Vec[rune]{}
+	at := Vec[int]{}
+	for i, r := range s {
+		rs = append(rs, r)
+		at = append(at, i)
+	}
+	at = append(at, len(s))
+	for i := 0; i < len(rs); {
+		n := t.next(rs[i:])
+		if err := t.word(s[at[i]:at[i+n]], out); err != nil {
+			return err
+		}
+		i += n
+	}
+	return nil
+}
+
+// Encode gives the tokens of s. With special, text that spells a special
+// token becomes that token; text from users should be encoded without.
+func (t *const Tokenizer) Encode(s string, special bool) (Vec[int32], error) {
+	out := Vec[int32]{}
+	for len(s) > 0 {
+		cut, size, id := len(s), 0, int32(-1)
+		if special {
+			for i := 0; i < len(s) && id < 0; i++ {
+				if s[i] != '<' && s[i] != '[' {
+					continue
+				}
+				for _, p := range t.starts {
+					if strings.HasPrefix(s[i:], p) {
+						cut, size, id = i, len(p), t.special[p]
+						break
+					}
+				}
+			}
+		}
+		if err := t.plain(s[:cut], &out); err != nil {
+			return _, err
+		}
+		if id >= 0 {
+			out = append(out, id)
+		}
+		s = s[cut+size:]
+	}
+	return out, nil
+}

@@ -1,0 +1,128 @@
+package engine
+
+import (
+	"fmt"
+	"math"
+	"strings"
+
+	"github.com/qizhanchan/goc-infer/gguf"
+	"github.com/qizhanchan/goc-infer/metal"
+)
+
+// A source is a model file on the GPU and the kernels made for it.
+type source struct {
+	file    gguf.File
+	w       metal.Buffer
+	lib     metal.Library
+	kernels map[string]metal.Kernel
+}
+
+func open(path string, lib metal.Library) (source, error) {
+	f, err := gguf.Open(path)
+	if err != nil {
+		return _, err
+	}
+	w, err := unsafe(metal.Wrap(f.Addr(), f.Mapped()))
+	if err != nil {
+		return _, err
+	}
+	return source{file: move f, w: w, lib: lib}, nil
+}
+
+func rowsOf(i int) int { return 16 << uint(i) }
+
+// A mat is a weight matrix and the kernels that multiply by it.
+type mat struct {
+	at   metal.Slot
+	mv   metal.Kernel
+	mm   [4]metal.Kernel // for up to 16, 32, 64 and more rows
+	cols int
+	rows int
+	scale float32
+}
+
+// kernel gives the pipeline of a kernel with these constants, made once.
+func (s *source) kernel(name string, consts ...int32) (metal.Kernel, error) {
+	key := fmt.Sprint(name, consts)
+	if k := &s.kernels[key]; k != nil {
+		return *k, nil
+	}
+	k, err := s.lib.Kernel(name, consts...)
+	if err != nil {
+		return _, err
+	}
+	s.kernels[key] = k
+	return k, nil
+}
+
+func (s *const source) weight(name string, cols int, rows int) (gguf.Tensor, error) {
+	t := &s.file.Tensors[name]
+	if t == nil {
+		return _, fmt.Errorf("engine: the model has no tensor %s", name)
+	}
+	if t.Cols != cols || t.Rows != rows || t.Depth != 1 {
+		return _, fmt.Errorf("engine: tensor %s is %d×%d, not %d×%d", name, t.Cols, t.Rows, cols, rows)
+	}
+	return *t, nil
+}
+
+// scale reads the factor NVFP4 matrices have beside their block scales.
+func (s *const source) scale(name string) (float32, error) {
+	t := &s.file.Tensors[strings.TrimSuffix(name, ".weight")+".scale"]
+	if t == nil {
+		return 1, nil
+	}
+	if t.Type != gguf.F32 || t.Bytes != 4 {
+		return 0, fmt.Errorf("engine: the scale of %s is not a single number", name)
+	}
+	return s.file.Float32(t.Off), nil
+}
+
+func (s *source) mat(name string, cols int, rows int) (mat, error) {
+	t, err := s.weight(name, cols, rows)
+	if err != nil {
+		return _, err
+	}
+	if cols%256 != 0 || rows < 8 {
+		return _, fmt.Errorf("engine: tensor %s: %d×%d is not supported", name, cols, rows)
+	}
+	m := mat{at: s.w.At(t.Off), cols: cols, rows: rows}
+	if m.scale, err = s.scale(name); err != nil {
+		return _, err
+	}
+	m.mv, err = s.kernel("mv_"+t.Type.String(), int32(cols), int32(rows))
+	if err != nil {
+		return _, err
+	}
+	for i := range m.mm {
+		m.mm[i], err = s.kernel(fmt.Sprintf("mm%d_%s", rowsOf(i), t.Type.String()), int32(cols), int32(rows))
+		if err != nil {
+			return _, err
+		}
+	}
+	return m, nil
+}
+
+func (s *const source) vec(name string, n int) (metal.Slot, error) {
+	t, err := s.weight(name, n, 1)
+	if err != nil {
+		return _, err
+	}
+	if t.Type != gguf.F32 {
+		return _, fmt.Errorf("engine: tensor %s is %s, not f32", name, t.Type.String())
+	}
+	return s.w.At(t.Off), nil
+}
+
+func freqs(base float64, d int) (metal.Buffer, error) {
+	b, err := metal.NewBuffer(d / 2 * 4)
+	if err != nil {
+		return _, err
+	}
+	p := unsafe.FromAddr[float32](b.Addr())
+	for i := range d / 2 {
+		unsafe(p.Add(i).Store(float32(math.Pow(base, -2*float64(i)/float64(d)))))
+	}
+	return b, nil
+}
+

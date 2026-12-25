@@ -1,0 +1,165 @@
+package gguf
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+)
+
+// A Writer makes a GGUF file: metadata and the tensor list first, then the
+// data of each tensor in the same order.
+type Writer struct {
+	kv      Vec[byte]
+	nkv     int
+	infos   Vec[byte]
+	names   Vec[string]
+	sizes   Vec[int]
+	off     int
+	out     ?os.File
+	next    int
+}
+
+const align = 32
+
+func pad(n int) int { return (n + align - 1) / align * align }
+
+func num(b *Vec[byte], v uint64, n int) {
+	for i := range n {
+		*b = append(*b, byte(v>>(8*uint(i))))
+	}
+}
+
+func text(b *Vec[byte], s string) {
+	num(b, uint64(len(s)), 8)
+	*b = append(*b, s...)
+}
+
+func (w *Writer) key(k string, t uint32) {
+	text(&w.kv, k)
+	num(&w.kv, uint64(t), 4)
+	w.nkv++
+}
+
+func (w *Writer) Str(k string, v string) {
+	w.key(k, 8)
+	text(&w.kv, v)
+}
+
+func (w *Writer) U32(k string, v int) {
+	w.key(k, 4)
+	num(&w.kv, uint64(v), 4)
+}
+
+func (w *Writer) F32(k string, v float64) {
+	w.key(k, 6)
+	num(&w.kv, uint64(math.Float32bits(float32(v))), 4)
+}
+
+func (w *Writer) Bool(k string, v bool) {
+	w.key(k, 7)
+	w.kv = append(w.kv, byte(0))
+	if v {
+		w.kv[len(w.kv)-1] = 1
+	}
+}
+
+func (w *Writer) list(k string, t uint32, n int) {
+	w.key(k, 9)
+	num(&w.kv, uint64(t), 4)
+	num(&w.kv, uint64(n), 8)
+}
+
+func (w *Writer) Strs(k string, v []const string) {
+	w.list(k, 8, len(v))
+	for _, s := range v {
+		text(&w.kv, s)
+	}
+}
+
+func (w *Writer) I32s(k string, v []const int32) {
+	w.list(k, 5, len(v))
+	for _, x := range v {
+		num(&w.kv, uint64(uint32(x)), 4)
+	}
+}
+
+func (w *Writer) Bools(k string, v []const bool) {
+	w.list(k, 7, len(v))
+	for _, x := range v {
+		w.kv = append(w.kv, byte(0))
+		if x {
+			w.kv[len(w.kv)-1] = 1
+		}
+	}
+}
+
+// Tensor announces a tensor; dims has the row length first.
+func (w *Writer) Tensor(name string, t Type, dims ...int) {
+	text(&w.infos, name)
+	num(&w.infos, uint64(len(dims)), 4)
+	n := 1
+	for _, d := range dims {
+		num(&w.infos, uint64(d), 8)
+		n *= d
+	}
+	num(&w.infos, uint64(uint32(t)), 4)
+	num(&w.infos, uint64(w.off), 8)
+	c, b := t.Block()
+	w.names = append(w.names, name)
+	w.sizes = append(w.sizes, n/c*b)
+	w.off += pad(n / c * b)
+}
+
+// Create writes everything before the data. Data must follow.
+func (w *Writer) Create(path string) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	b := Vec[byte]{}
+	num(&b, 0x46554747, 4)
+	num(&b, 3, 4)
+	num(&b, uint64(len(w.names)), 8)
+	num(&b, uint64(w.nkv), 8)
+	b = append(b, w.kv...)
+	b = append(b, w.infos...)
+	for len(b)%align != 0 {
+		b = append(b, byte(0))
+	}
+	if _, err := f.Write(b); err != nil {
+		return err
+	}
+	w.out = move f
+	return nil
+}
+
+// Data writes the data of the next tensor, which must be the named one.
+func (w *Writer) Data(name string, b []const byte) error {
+	if w.next >= len(w.names) || w.names[w.next] != name || w.sizes[w.next] != len(b) {
+		return fmt.Errorf("gguf: tensor %s is out of order or has %d bytes, not what was announced", name, len(b))
+	}
+	if w.out == nil {
+		return errors.New("gguf: Data before Create")
+	}
+	if _, err := w.out.Write(b); err != nil {
+		return err
+	}
+	var zero [align]byte
+	if _, err := w.out.Write(zero[:pad(len(b))-len(b)]); err != nil {
+		return err
+	}
+	w.next++
+	return nil
+}
+
+func (w *Writer) Close() error {
+	if w.next != len(w.names) {
+		return fmt.Errorf("gguf: %d tensors have no data", len(w.names)-w.next)
+	}
+	if w.out != nil {
+		return w.out.Close()
+	}
+	return io.ErrUnexpectedEOF
+}

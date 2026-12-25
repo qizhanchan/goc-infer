@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"flag"
 	"fmt"
 	"math"
@@ -10,6 +11,9 @@ import (
 	"strings"
 
 	"github.com/qizhanchan/goc-infer/engine"
+	"github.com/qizhanchan/goc-infer/gguf"
+	"github.com/qizhanchan/goc-infer/ollama"
+	"github.com/qizhanchan/goc-infer/token"
 )
 
 func fail(err error) {
@@ -114,14 +118,102 @@ func prof(model string, p int, n int) error {
 	if err != nil {
 		return err
 	}
+	if n == 0 {
+		return e.MulBench()
+	}
 	return e.Profile(p, n)
+}
+
+// tokenize prints the tokens of a text file, one id a line.
+func tokenize(model string, path string) error {
+	f, err := gguf.Open(model)
+	if err != nil {
+		return err
+	}
+	t, err := token.New(&f)
+	if err != nil {
+		return err
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	ids, err := t.Encode(string(b), true)
+	if err != nil {
+		return err
+	}
+	if t.Decode(ids) != string(b) {
+		return errors.New("tokenize: the tokens do not spell the text")
+	}
+	o := os.Stdout()
+	w := bufio.NewWriterSize(&o, 1<<16)
+	for _, id := range ids {
+		fmt.Fprintln(&w, id)
+	}
+	return w.Flush()
+}
+
+// run continues a prompt (or, with chat, answers it) and prints what it gets.
+func run(model string, draft string, prompt string, chat bool, n int) error {
+	e, err := engine.Load(model, engine.Options{Context: 8192, Draft: draft})
+	if err != nil {
+		return err
+	}
+	f, err := gguf.Open(model)
+	if err != nil {
+		return err
+	}
+	t, err := token.New(&f)
+	if err != nil {
+		return err
+	}
+	if chat {
+		prompt = token.Chat(e.Cfg.Arch, prompt)
+	}
+	ids, err := t.Encode(prompt, chat)
+	if err != nil {
+		return err
+	}
+	if t.AddBOS && !chat && t.BOS >= 0 {
+		all := Vec[int32]{t.BOS}
+		all = append(all, ids...)
+		ids = move all
+	}
+	if len(ids) == 0 {
+		return errors.New("the prompt is empty")
+	}
+	o := os.Stdout()
+	s, err := e.Generate(ids, 0, n, func(id int32) bool {
+		if t.End(id) {
+			return false
+		}
+		o.WriteString(t.Piece(id))
+		return true
+	})
+	if err != nil {
+		return err
+	}
+	w := os.Stderr()
+	fmt.Fprintf(&w, "\n\n%d prompt tokens at %.1f t/s, %d tokens at %.2f t/s\n", s.Prompt, float64(s.Prompt)/s.PromptSeconds, s.Tokens, float64(s.Tokens-1)/s.Seconds)
+	if s.Spec.Rounds > 0 {
+		fmt.Fprintf(&w, "%d rounds, %.2f of %.1f guesses held per round\n", s.Spec.Rounds, float64(s.Spec.Accepted)/float64(s.Spec.Rounds), float64(s.Spec.Drafted)/float64(s.Spec.Rounds))
+	}
+	return nil
+}
+
+func convert(name string, out string, draft string) error {
+	m, err := ollama.Find(name)
+	if err != nil {
+		return err
+	}
+	return m.Convert(out, draft)
 }
 
 func main() {
 	args := os.Args()
 	if len(args) < 3 {
 		w := os.Stderr()
-	fmt.Fprintln(&w, "usage: goc-infer bench|dump model.gguf [flags]")
+	fmt.Fprintln(&w, "usage: goc-infer run|bench|prof|dump|tokenize model.gguf [flags]\n       goc-infer import ollama-model -o model.gguf [-draft draft.gguf]")
 		os.Exit(2)
 	}
 	fs := flag.NewFlagSet(args[1], flag.ExitOnError)
@@ -135,6 +227,12 @@ func main() {
 	fs.StringVar(&tokens, "tokens", "", "file of token ids")
 	out := "logits.bin"
 	fs.StringVar(&out, "o", "logits.bin", "output file")
+	prompt := ""
+	fs.StringVar(&prompt, "prompt", "", "text to continue or answer")
+	chat := false
+	fs.BoolVar(&chat, "chat", false, "wrap the prompt as a user message")
+	draft := ""
+	fs.StringVar(&draft, "draft", "", "draft model file")
 	batch := 512
 	fs.IntVar(&batch, "b", 512, "most tokens evaluated at once")
 	fs.Parse(args[3:])
@@ -144,6 +242,12 @@ func main() {
 		err = bench(args[2], p, n, r)
 	case "prof":
 		err = prof(args[2], p, n)
+	case "tokenize":
+		err = tokenize(args[2], tokens)
+	case "run":
+		err = run(args[2], draft, prompt, chat, n)
+	case "import":
+		err = convert(args[2], out, draft)
 	case "dump":
 		err = dump(args[2], tokens, out, batch)
 	default:

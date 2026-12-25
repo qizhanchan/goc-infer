@@ -299,3 +299,9 @@ func (f *const File) Str(key string) string {
 	}
 	return ""
 }
+
+// Float32 reads a number of a tensor; off is from the start of the file.
+func (f *const File) Float32(off int) float32 {
+	r := reader{base: f.base, size: f.size, p: off}
+	return math.Float32frombits(uint32(r.uint(4)))
+}

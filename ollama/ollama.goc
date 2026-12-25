@@ -1,0 +1,653 @@
+// Package ollama turns a model that Ollama stores as one file per tensor
+// (safetensors, NVFP4) into GGUF files. The weights are only rearranged: the
+// 4-bit codes and their block scales go over bit for bit.
+package ollama
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"slices"
+	"strings"
+
+	"github.com/qizhanchan/goc-infer/gguf"
+)
+
+type manifestLayer struct {
+	MediaType string `json:"mediaType"`
+	Digest    string `json:"digest"`
+	Size      int    `json:"size"`
+	Name      string `json:"name"`
+}
+
+type manifest struct {
+	Layers Vec[manifestLayer] `json:"layers"`
+}
+
+type rope struct {
+	Theta float64 `json:"rope_theta"`
+}
+
+type dflash struct {
+	BlockSize    int        `json:"block_size"`
+	MaskToken    int        `json:"mask_token_id"`
+	TargetLayers Vec[int32] `json:"target_layer_ids"`
+	ConvKernel   int        `json:"conv_kernel_size"`
+	ConvGroup    int        `json:"conv_group_size"`
+	Rank         int        `json:"selector_rank"`
+	TopK         int        `json:"selector_top_k"`
+}
+
+type textConfig struct {
+	Dim        int         `json:"hidden_size"`
+	FF         int         `json:"intermediate_size"`
+	Layers     int         `json:"num_hidden_layers"`
+	Heads      int         `json:"num_attention_heads"`
+	KVHeads    int         `json:"num_key_value_heads"`
+	HeadDim    int         `json:"head_dim"`
+	Eps        float64     `json:"rms_norm_eps"`
+	Rope       rope        `json:"rope_parameters"`
+	Vocab      int         `json:"vocab_size"`
+	Context    int         `json:"max_position_embeddings"`
+	Window     int         `json:"sliding_window"`
+	LayerTypes Vec[string] `json:"layer_types"`
+	SoftCap    float64     `json:"final_logit_softcapping"`
+	OutScale   float64     `json:"output_multiplier"`
+	QKScale    float64     `json:"qk_scale_factor"`
+	DFlash     dflash      `json:"dflash_config"`
+}
+
+type config struct {
+	Architectures Vec[string] `json:"architectures"`
+	Text          textConfig  `json:"text_config"`
+}
+
+type addedToken struct {
+	ID      int    `json:"id"`
+	Content string `json:"content"`
+	Special bool   `json:"special"`
+}
+
+type bpe struct {
+	Vocab        map[string]int   `json:"vocab"`
+	Merges       Vec[Vec[string]] `json:"merges"`
+	IgnoreMerges bool             `json:"ignore_merges"`
+}
+
+type tokenizer struct {
+	Added Vec[addedToken] `json:"added_tokens"`
+	Model bpe             `json:"model"`
+}
+
+// A Model is a manifest and where its files are.
+type Model struct {
+	dir   string
+	files map[string]string
+}
+
+// Find looks a model such as "muse-glimmer-1.5" up in Ollama's store.
+func Find(name string) (Model, error) {
+	home := os.Getenv("OLLAMA_MODELS")
+	if home == "" {
+		home = os.Getenv("HOME") + "/.ollama/models"
+	}
+	tag := "latest"
+	if i := strings.LastIndex(name, ":"); i >= 0 {
+		tag = name[i+1:]
+		name = name[:i]
+	}
+	if strings.Contains(name, "..") || strings.Contains(tag, "/") {
+		return _, fmt.Errorf("ollama: bad model name %q", name)
+	}
+	if !strings.Contains(name, "/") {
+		name = "library/" + name
+	}
+	var data Vec[byte]
+	found := false
+	for _, d := range [...]string{"manifests-v2", "manifests"} {
+		b, err := os.ReadFile(home + "/" + d + "/registry.ollama.ai/" + name + "/" + tag)
+		if err == nil {
+			data = move b
+			found = true
+			break
+		}
+	}
+	if !found {
+		return _, fmt.Errorf("ollama: %s:%s is not downloaded", name, tag)
+	}
+	var m manifest
+	if err := json.Unmarshal(data, &m); err != nil {
+		return _, err
+	}
+	r := Model{dir: home + "/blobs/"}
+	for _, l := range m.Layers {
+		if l.Name != "" {
+			r.files[l.Name] = strings.ReplaceAll(l.Digest, ":", "-")
+		}
+	}
+	if len(r.files) == 0 {
+		return _, errors.New("ollama: this model is not stored by tensor; its GGUF can be used directly")
+	}
+	return r, nil
+}
+
+func (m *const Model) read(name string) (Vec[byte], error) {
+	f := &m.files[name]
+	if f == nil {
+		return _, fmt.Errorf("ollama: the model has no %s", name)
+	}
+	return os.ReadFile(m.dir + *f)
+}
+
+type stTensor struct {
+	DType string   `json:"dtype"`
+	Shape Vec[int] `json:"shape"`
+	Off   Vec[int] `json:"data_offsets"`
+}
+
+// A tensor file: the parts are ranges of data.
+type tensorFile struct {
+	data  Vec[byte]
+	parts map[string]stTensor
+}
+
+func le(b []const byte, n int) uint64 {
+	v := uint64(0)
+	for i := n - 1; i >= 0; i-- {
+		v = v<<8 | uint64(b[i])
+	}
+	return v
+}
+
+func (m *const Model) tensor(name string) (tensorFile, error) {
+	b, err := m.read(name)
+	if err != nil {
+		return _, err
+	}
+	if len(b) < 8 {
+		return _, fmt.Errorf("ollama: %s is damaged", name)
+	}
+	n := int(le(b, 8))
+	if n < 2 || n > len(b)-8 {
+		return _, fmt.Errorf("ollama: %s is damaged", name)
+	}
+	// The header also holds a map of strings; the tensors are read one by one.
+	raw := map[string]json.RawMessage{}
+	if err := json.Unmarshal(b[8:8+n], &raw); err != nil {
+		return _, err
+	}
+	t := tensorFile{}
+	for k, v := range raw {
+		if k == "__metadata__" {
+			continue
+		}
+		var p stTensor
+		if err := json.Unmarshal(v, &p); err != nil {
+			return _, err
+		}
+		if len(p.Off) != 2 || p.Off[0] < 0 || p.Off[1] < p.Off[0] || p.Off[1] > len(b)-8-n {
+			return _, fmt.Errorf("ollama: %s is damaged", name)
+		}
+		p.Off[0] += 8 + n
+		p.Off[1] += 8 + n
+		t.parts[k] = move p
+	}
+	t.data = move b
+	return t, nil
+}
+
+func (t *const tensorFile) part(name string) ([]const byte, error) {
+	p := &t.parts[name]
+	if p == nil {
+		return _, fmt.Errorf("ollama: a tensor file has no %s", name)
+	}
+	return t.data[p.Off[0]:p.Off[1]], nil
+}
+
+// spread puts the 8 nibbles of x into 8 bytes.
+func spread(x uint64) uint64 {
+	x &= 0xffffffff
+	x = (x | x<<16) & 0x0000ffff0000ffff
+	x = (x | x<<8) & 0x00ff00ff00ff00ff
+	return (x | x<<4) & 0x0f0f0f0f0f0f0f0f
+}
+
+// permuted says which row of the source is row r: rotary pairs i and i+d/2 of
+// each head become neighbors.
+func permuted(r int, headDim int) int {
+	if headDim == 0 {
+		return r
+	}
+	h, i := r/headDim, r%headDim
+	return h*headDim + (i&1)*(headDim/2) + i/2
+}
+
+// nvfp4 rearranges a matrix into GGUF's blocks: 4 scales, then 64 codes, the
+// 16 codes of a scale as 8 low nibbles and 8 high ones.
+func (m *const Model) nvfp4(name string, rows int, cols int, headDim int) (Vec[byte], float32, error) {
+	t, err := m.tensor(name)
+	if err != nil {
+		return _, 0, err
+	}
+	w, err := t.part(name)
+	if err != nil {
+		return _, 0, err
+	}
+	s, err := t.part(name + ".scale")
+	if err != nil {
+		return _, 0, err
+	}
+	g, err := t.part(name + ".global_scale")
+	if err != nil {
+		return _, 0, err
+	}
+	if len(w) != rows*cols/2 || len(s) != rows*cols/16 || len(g) != 4 || cols%64 != 0 {
+		return _, 0, fmt.Errorf("ollama: %s is not a %d×%d NVFP4 matrix", name, rows, cols)
+	}
+	out := make(Vec[byte], rows*cols/64*36)
+	o := 0
+	for r := range rows {
+		from := permuted(r, headDim)
+		wr := w[from*cols/2 : (from+1)*cols/2]
+		sr := s[from*cols/16 : (from+1)*cols/16]
+		for b := 0; b < cols/64; b++ {
+			for k := range 4 {
+				out[o+k] = sr[b*4+k] & 0x7f
+				x := le(wr[b*32+k*8:b*32+k*8+8], 8)
+				y := spread(x) | spread(x>>32)<<4
+				for i := range 8 {
+					out[o+4+k*8+i] = byte(y >> (8 * uint(i)))
+				}
+			}
+			o += 36
+		}
+	}
+	return move out, math.Float32frombits(uint32(le(g, 4))), nil
+}
+
+func half(f float32) uint16 {
+	b := math.Float32bits(f)
+	sign := uint16(b >> 16 & 0x8000)
+	a := math.Float32frombits(b & 0x7fffffff)
+	if a >= 65520 {
+		return sign | 0x7c00
+	}
+	if a < 6.103515625e-05 {
+		return sign | uint16(math.RoundToEven(float64(a)*16777216))
+	}
+	m := b & 0x7fffff
+	e := uint32(b>>23&0xff) - 112
+	r := e<<10 | m>>13
+	rest := m & 0x1fff
+	if rest > 0x1000 || (rest == 0x1000 && r&1 == 1) {
+		r++
+	}
+	return sign | uint16(r)
+}
+
+// decoded gives an NVFP4 matrix as half floats.
+func (m *const Model) decoded(name string, rows int, cols int) (Vec[byte], error) {
+	b, scale, err := m.nvfp4(name, rows, cols, 0)
+	if err != nil {
+		return _, err
+	}
+	code := [8]float32{0, 0.5, 1, 1.5, 2, 3, 4, 6}
+	table := make(Vec[uint16], 128*16)
+	for s := range 128 {
+		e, f := s>>3, float64(s&7)/8
+		v := f * math.Pow(2, -6)
+		if e > 0 {
+			v = (1 + f) * math.Pow(2, float64(e-7))
+		}
+		for c := range 8 {
+			h := half(float32(v * float64(code[c]) * float64(scale)))
+			table[s*16+c] = h
+			table[s*16+c+8] = h | 0x8000
+		}
+	}
+	out := make(Vec[byte], rows*cols*2)
+	o := 0
+	for p := 0; p < len(b); p += 36 {
+		for k := range 4 {
+			t := table[int(b[p+k])*16 : int(b[p+k])*16+16]
+			for i := range 8 {
+				q := b[p+4+k*8+i]
+				lo, hi := t[q&15], t[q>>4]
+				out[o+2*i] = byte(lo)
+				out[o+2*i+1] = byte(lo >> 8)
+				out[o+16+2*i] = byte(hi)
+				out[o+16+2*i+1] = byte(hi >> 8)
+			}
+			o += 32
+		}
+	}
+	return out, nil
+}
+
+// floats gives a BF16 or F32 tensor as float32 bytes, with add added.
+func (m *const Model) floats(name string, n int, add float32) (Vec[byte], error) {
+	t, err := m.tensor(name)
+	if err != nil {
+		return _, err
+	}
+	w, err := t.part(name)
+	if err != nil {
+		return _, err
+	}
+	out := make(Vec[byte], n*4)
+	size := len(w) / n
+	if len(w) != n*size || (size != 2 && size != 4) {
+		return _, fmt.Errorf("ollama: %s does not have %d numbers", name, n)
+	}
+	for i := range n {
+		v := uint32(le(w[i*size:(i+1)*size], size))
+		if size == 2 {
+			v <<= 16
+		}
+		x := math.Float32bits(math.Float32frombits(v) + add)
+		for k := range 4 {
+			out[i*4+k] = byte(x >> (8 * uint(k)))
+		}
+	}
+	return out, nil
+}
+
+// raw gives the bytes of a tensor as they are.
+func (m *const Model) raw(name string, n int) (Vec[byte], error) {
+	t, err := m.tensor(name)
+	if err != nil {
+		return _, err
+	}
+	w, err := t.part(name)
+	if err != nil {
+		return _, err
+	}
+	if len(w) != n {
+		return _, fmt.Errorf("ollama: %s has %d bytes, not %d", name, len(w), n)
+	}
+	return slices.Clone(w), nil
+}
+
+// How a tensor is made.
+type how int
+
+const (
+	asNVFP4 how = iota
+	asHalf       // NVFP4 decoded to half floats
+	asFloat      // BF16 to float32
+	asBF16
+	asConst // a vector of one value
+	asScale // the scale of an NVFP4 matrix written before it
+)
+
+type job struct {
+	out     string
+	in      string
+	how     how
+	cols    int
+	rows    int
+	headDim int     // rows are rotary pairs to rearrange
+	add     float32 // added to, or the value of, a float tensor
+}
+
+func (m *const Model) write(w *gguf.Writer, jobs []const job, path string) error {
+	for _, j := range jobs {
+		switch j.how {
+		case asNVFP4:
+			w.Tensor(j.out, gguf.NVFP4, j.cols, j.rows)
+			w.Tensor(strings.TrimSuffix(j.out, ".weight")+".scale", gguf.F32, 1)
+		case asHalf:
+			w.Tensor(j.out, gguf.F16, j.cols, j.rows)
+		case asBF16:
+			w.Tensor(j.out, gguf.BF16, j.cols, j.rows)
+		case asFloat, asConst:
+			if j.headDim > 0 {
+				w.Tensor(j.out, gguf.F32, j.cols, j.rows, j.headDim)
+			} else {
+				w.Tensor(j.out, gguf.F32, j.cols)
+			}
+		default:
+			return errors.New("ollama: bad job")
+		}
+	}
+	if err := w.Create(path); err != nil {
+		return err
+	}
+	for i, j := range jobs {
+		if i%50 == 0 {
+			fmt.Printf("%s: %d of %d tensors\n", path, i, len(jobs))
+		}
+		var b Vec[byte]
+		var err error
+		switch j.how {
+		case asNVFP4:
+			scale := float32(0)
+			if b, scale, err = m.nvfp4(j.in, j.rows, j.cols, j.headDim); err != nil {
+				return err
+			}
+			if err := w.Data(j.out, b); err != nil {
+				return err
+			}
+			x := math.Float32bits(scale)
+			sb := [...]byte{byte(x), byte(x >> 8), byte(x >> 16), byte(x >> 24)}
+			if err := w.Data(strings.TrimSuffix(j.out, ".weight")+".scale", sb[:]); err != nil {
+				return err
+			}
+			continue
+		case asHalf:
+			b, err = m.decoded(j.in, j.rows, j.cols)
+		case asBF16:
+			b, err = m.raw(j.in, j.rows*j.cols*2)
+		case asConst:
+			b = make(Vec[byte], j.cols*4)
+			x := math.Float32bits(j.add)
+			for k := range b {
+				b[k] = byte(x >> (8 * uint(k&3)))
+			}
+		default:
+			b, err = m.floats(j.in, j.cols*max(1, j.rows)*max(1, j.headDim), j.add)
+		}
+		if err != nil {
+			return err
+		}
+		if err := w.Data(j.out, b); err != nil {
+			return err
+		}
+	}
+	return w.Close()
+}
+
+func (m *const Model) vocabulary(w *gguf.Writer, size int) error {
+	b, err := m.read("tokenizer.json")
+	if err != nil {
+		return err
+	}
+	var t tokenizer
+	if err := json.Unmarshal(b, &t); err != nil {
+		return err
+	}
+	tokens := make(Vec[string], size)
+	types := make(Vec[int32], size)
+	for i := range size {
+		tokens[i] = fmt.Sprintf("[PAD%d]", i)
+		types[i] = 5
+	}
+	for s, id := range t.Model.Vocab {
+		if id < 0 || id >= size {
+			return errors.New("ollama: a token is outside the vocabulary")
+		}
+		tokens[id] = s
+		types[id] = 1
+	}
+	for _, a := range t.Added {
+		if a.ID < 0 || a.ID >= size {
+			return errors.New("ollama: a token is outside the vocabulary")
+		}
+		tokens[a.ID] = a.Content
+		types[a.ID] = 4
+		if a.Special {
+			types[a.ID] = 3
+		}
+	}
+	merges := Vec[string]{}
+	for _, p := range t.Model.Merges {
+		if len(p) != 2 {
+			return errors.New("ollama: a merge is not a pair")
+		}
+		merges = append(merges, p[0]+" "+p[1])
+	}
+	w.Str("tokenizer.ggml.model", "gpt2")
+	w.Str("tokenizer.ggml.pre", "llama4") // the o200k pattern
+	w.Strs("tokenizer.ggml.tokens", tokens)
+	w.I32s("tokenizer.ggml.token_type", types)
+	w.Strs("tokenizer.ggml.merges", merges)
+	w.U32("tokenizer.ggml.bos_token_id", 200000)
+	w.U32("tokenizer.ggml.eos_token_id", 200001)
+	w.U32("tokenizer.ggml.eot_token_id", 200008)
+	w.U32("tokenizer.ggml.padding_token_id", 200018)
+	w.Bool("tokenizer.ggml.add_bos_token", true)
+	w.Bool("goc.tokenizer.ignore_merges", t.Model.IgnoreMerges)
+	return nil
+}
+
+func shape(w *gguf.Writer, a string, c *const textConfig) {
+	w.Str("general.architecture", a)
+	w.U32("general.quantization_version", 2)
+	w.U32(a+".block_count", c.Layers)
+	w.U32(a+".context_length", c.Context)
+	w.U32(a+".embedding_length", c.Dim)
+	w.U32(a+".feed_forward_length", c.FF)
+	w.U32(a+".attention.head_count", c.Heads)
+	w.U32(a+".attention.head_count_kv", c.KVHeads)
+	w.U32(a+".attention.key_length", c.HeadDim)
+	w.U32(a+".attention.value_length", c.HeadDim)
+	w.F32(a+".attention.layer_norm_rms_epsilon", c.Eps)
+	w.U32(a+".rope.dimension_count", c.HeadDim)
+	w.F32(a+".rope.freq_base", c.Rope.Theta)
+	w.U32(a+".vocab_size", c.Vocab)
+	w.U32(a+".attention.sliding_window", c.Window)
+	p := Vec[bool]{}
+	for _, t := range c.LayerTypes {
+		p = append(p, t == "sliding_attention")
+	}
+	w.Bools(a+".attention.sliding_window_pattern", p)
+}
+
+// Convert writes the text model to path and, when draft is not empty, the
+// draft model for speculative decoding to draft.
+func (m *const Model) Convert(path string, draft string) error {
+	b, err := m.read("config.json")
+	if err != nil {
+		return err
+	}
+	var c config
+	if err := json.Unmarshal(b, &c); err != nil {
+		return err
+	}
+	if len(c.Architectures) == 0 || c.Architectures[0] != "MuseGlimmerForConditionalGeneration" {
+		return errors.New("ollama: only Muse Glimmer can be converted")
+	}
+	t := &c.Text
+	qd, kd := t.Heads*t.HeadDim, t.KVHeads*t.HeadDim
+	if path != "" {
+		var w gguf.Writer
+		shape(&w, "muse-glimmer", t)
+		w.Str("general.name", "Muse Glimmer 1.5")
+		w.F32("muse-glimmer.final_logit_softcapping", t.SoftCap)
+		w.F32("muse-glimmer.logit_scale", t.OutScale)
+		if err := m.vocabulary(&w, t.Vocab); err != nil {
+			return err
+		}
+		jobs := Vec[job]{
+			{out: "token_embd.weight", in: "model.language_model.embed_tokens.weight", how: asHalf, cols: t.Dim, rows: t.Vocab},
+			{out: "output.weight", in: "lm_head.weight", cols: t.Dim, rows: t.Vocab},
+			{out: "output_norm.weight", in: "model.language_model.norm.weight", how: asFloat, cols: t.Dim},
+		}
+		for i := range t.Layers {
+			o := fmt.Sprintf("blk.%d.", i)
+			n := fmt.Sprintf("model.language_model.layers.%d.", i)
+			jobs = append(jobs, job{out: o + "attn_norm.weight", in: n + "input_layernorm.weight", how: asFloat, cols: t.Dim, add: 1})
+			jobs = append(jobs, job{out: o + "post_attention_norm.weight", in: n + "post_attention_layernorm.weight", how: asFloat, cols: t.Dim, add: 1})
+			jobs = append(jobs, job{out: o + "ffn_norm.weight", in: n + "pre_feedforward_layernorm.weight", how: asFloat, cols: t.Dim, add: 1})
+			jobs = append(jobs, job{out: o + "post_ffw_norm.weight", in: n + "post_feedforward_layernorm.weight", how: asFloat, cols: t.Dim, add: 1})
+			jobs = append(jobs, job{out: o + "attn_q_norm.weight", how: asConst, cols: t.HeadDim, add: float32(t.QKScale)})
+			jobs = append(jobs, job{out: o + "attn_k_norm.weight", how: asConst, cols: t.HeadDim, add: 1})
+			jobs = append(jobs, job{out: o + "attn_q.weight", in: n + "self_attn.q_proj.weight", cols: t.Dim, rows: qd, headDim: t.HeadDim})
+			jobs = append(jobs, job{out: o + "attn_k.weight", in: n + "self_attn.k_proj.weight", cols: t.Dim, rows: kd, headDim: t.HeadDim})
+			jobs = append(jobs, job{out: o + "attn_v.weight", in: n + "self_attn.v_proj.weight", cols: t.Dim, rows: kd})
+			jobs = append(jobs, job{out: o + "attn_gate.weight", in: n + "self_attn.gate_proj.weight", cols: t.Dim, rows: qd})
+			jobs = append(jobs, job{out: o + "attn_output.weight", in: n + "self_attn.o_proj.weight", cols: qd, rows: t.Dim})
+			jobs = append(jobs, job{out: o + "ffn_gate.weight", in: n + "mlp.gate_proj.weight", cols: t.Dim, rows: t.FF})
+			jobs = append(jobs, job{out: o + "ffn_up.weight", in: n + "mlp.up_proj.weight", cols: t.Dim, rows: t.FF})
+			jobs = append(jobs, job{out: o + "ffn_down.weight", in: n + "mlp.down_proj.weight", cols: t.FF, rows: t.Dim})
+		}
+		if err := m.write(&w, jobs, path); err != nil {
+			return err
+		}
+	}
+	if draft == "" {
+		return nil
+	}
+	b, err = m.read("draft/config.json")
+	if err != nil {
+		return err
+	}
+	var d textConfig
+	if err := json.Unmarshal(b, &d); err != nil {
+		return err
+	}
+	var f *const dflash = &d.DFlash
+	var w gguf.Writer
+	shape(&w, "dflash", &d)
+	w.Str("general.name", "Muse Glimmer 1.5 DFlash2")
+	w.U32("dflash.block_size", f.BlockSize)
+	w.U32("dflash.conv_kernel_size", f.ConvKernel)
+	w.U32("dflash.conv_group_size", f.ConvGroup)
+	w.U32("dflash.selector_rank", f.Rank)
+	w.U32("dflash.selector_top_k", f.TopK)
+	w.Bool("dflash.attention.causal", false)
+	w.F32("dflash.logit_scale", t.OutScale)
+	w.F32("dflash.final_logit_softcapping", t.SoftCap)
+	// GGUF counts layer inputs: the output of layer i is the input of i+1.
+	taps := Vec[int32]{}
+	for _, l := range f.TargetLayers {
+		taps = append(taps, l+1)
+	}
+	w.I32s("dflash.target_layers", taps)
+	w.U32("tokenizer.ggml.mask_token_id", f.MaskToken)
+	if err := m.vocabulary(&w, d.Vocab); err != nil {
+		return err
+	}
+	qd, kd = d.Heads*d.HeadDim, d.KVHeads*d.HeadDim
+	proj := 2 * f.ConvKernel * d.Dim / f.ConvGroup
+	jobs := Vec[job]{
+		{out: "fc.weight", in: "draft.fc.weight", cols: d.Dim * len(taps), rows: d.Dim},
+		{out: "enc.output_norm.weight", in: "draft.hidden_norm.weight", how: asFloat, cols: d.Dim},
+		{out: "output_norm.weight", in: "draft.norm.weight", how: asFloat, cols: d.Dim},
+		{out: "selector_hidden.weight", in: "draft.candidate_selector.hidden_projection.weight", how: asBF16, cols: d.Dim, rows: f.Rank},
+		{out: "selector_predecessor.weight", in: "draft.candidate_selector.predecessor_codebook", how: asBF16, cols: f.Rank, rows: d.Vocab},
+		{out: "selector_successor.weight", in: "draft.candidate_selector.successor_codebook", how: asBF16, cols: f.Rank, rows: d.Vocab},
+	}
+	for i := range d.Layers {
+		o := fmt.Sprintf("blk.%d.", i)
+		n := fmt.Sprintf("draft.layers.%d.", i)
+		jobs = append(jobs, job{out: o + "attn_norm.weight", in: n + "input_layernorm.weight", how: asFloat, cols: d.Dim})
+		jobs = append(jobs, job{out: o + "ffn_norm.weight", in: n + "post_attention_layernorm.weight", how: asFloat, cols: d.Dim})
+		jobs = append(jobs, job{out: o + "attn_q_norm.weight", in: n + "self_attn.q_norm.weight", how: asFloat, cols: d.HeadDim})
+		jobs = append(jobs, job{out: o + "attn_k_norm.weight", in: n + "self_attn.k_norm.weight", how: asFloat, cols: d.HeadDim})
+		jobs = append(jobs, job{out: o + "attn_q.weight", in: n + "self_attn.q_proj.weight", cols: d.Dim, rows: qd})
+		jobs = append(jobs, job{out: o + "attn_k.weight", in: n + "self_attn.k_proj.weight", cols: d.Dim, rows: kd})
+		jobs = append(jobs, job{out: o + "attn_v.weight", in: n + "self_attn.v_proj.weight", cols: d.Dim, rows: kd})
+		jobs = append(jobs, job{out: o + "attn_output.weight", in: n + "self_attn.o_proj.weight", cols: qd, rows: d.Dim})
+		jobs = append(jobs, job{out: o + "ffn_gate.weight", in: n + "mlp.gate_proj.weight", cols: d.Dim, rows: d.FF})
+		jobs = append(jobs, job{out: o + "ffn_up.weight", in: n + "mlp.up_proj.weight", cols: d.Dim, rows: d.FF})
+		jobs = append(jobs, job{out: o + "ffn_down.weight", in: n + "mlp.down_proj.weight", cols: d.FF, rows: d.Dim})
+		jobs = append(jobs, job{out: o + "attn_conv_base", in: n + "attention_conv.base_kernel", how: asFloat, cols: d.Dim, rows: f.ConvKernel, headDim: 2})
+		jobs = append(jobs, job{out: o + "ffn_conv_base", in: n + "mlp_conv.base_kernel", how: asFloat, cols: d.Dim, rows: f.ConvKernel, headDim: 2})
+		jobs = append(jobs, job{out: o + "attn_conv_proj.weight", in: n + "attention_conv.kernel_projection.weight", how: asBF16, cols: d.Dim, rows: proj})
+		jobs = append(jobs, job{out: o + "ffn_conv_proj.weight", in: n + "mlp_conv.kernel_projection.weight", how: asBF16, cols: d.Dim, rows: proj})
+	}
+	return m.write(&w, jobs, draft)
+}

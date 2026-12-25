@@ -34,15 +34,6 @@ type Config struct {
 	Muse       bool // gated attention, post-norms, normalized embeddings
 }
 
-// A mat is a weight matrix and the kernels that multiply by it.
-type mat struct {
-	at   metal.Slot
-	mv   metal.Kernel
-	mm   metal.Kernel
-	cols int
-	rows int
-}
-
 type layer struct {
 	q, k, v, o, gate                       mat
 	ffGate, ffUp, ffDown                   mat
@@ -58,20 +49,20 @@ type Options struct {
 	Context int
 	Batch   int // most tokens evaluated at once
 	AllLogits bool
+	Draft   string // a DFlash2 draft model, for speculative decoding
 }
 
 // An Engine is a loaded model and its cache for one sequence.
 type Engine struct {
 	Cfg    Config
 	Opt    Options
-	file   gguf.File
-	lib    metal.Library
-	kernels map[string]metal.Kernel
+	src    source
 	layers Vec[layer]
 	out    mat
 	outNorm metal.Slot
 	embAt  metal.Slot
 	embK   metal.Kernel
+	embScale float32
 
 	kNormIn, kNormAdd, kNormEmb, kNormBare metal.Kernel
 	kQ, kK, kV, kAct, kArg                 metal.Kernel
@@ -79,6 +70,9 @@ type Engine struct {
 	x, h, y, g, u, q, a, k, v, gt metal.Buffer
 	logits metal.Buffer
 	toks   metal.Buffer // the token of each position
+	best   metal.Buffer // the choice of each row of logits
+	draft  ?Box[Draft]
+	draftFreq metal.Slot
 	Dispatches int
 	Barriers   int
 }
@@ -117,88 +111,24 @@ func config(f *const gguf.File) (Config, error) {
 	return c, nil
 }
 
-// kernel gives the pipeline of a kernel with these constants, made once.
-func (e *Engine) kernel(name string, consts ...int32) (metal.Kernel, error) {
-	key := fmt.Sprint(name, consts)
-	if k := &e.kernels[key]; k != nil {
-		return *k, nil
-	}
-	k, err := e.lib.Kernel(name, consts...)
-	if err != nil {
-		return _, err
-	}
-	e.kernels[key] = k
-	return k, nil
-}
-
-func (e *const Engine) weight(w metal.Buffer, name string, cols int, rows int) (gguf.Tensor, error) {
-	t := &e.file.Tensors[name]
-	if t == nil {
-		return _, fmt.Errorf("engine: the model has no tensor %s", name)
-	}
-	if t.Cols != cols || t.Rows != rows || t.Depth != 1 {
-		return _, fmt.Errorf("engine: tensor %s is %d×%d, not %d×%d", name, t.Cols, t.Rows, cols, rows)
-	}
-	return *t, nil
-}
-
-func (e *Engine) mat(w metal.Buffer, name string, cols int, rows int) (mat, error) {
-	t, err := e.weight(w, name, cols, rows)
-	if err != nil {
-		return _, err
-	}
-	if cols%256 != 0 || rows < 8 {
-		return _, fmt.Errorf("engine: tensor %s: %d×%d is not supported", name, cols, rows)
-	}
-	m := mat{at: w.At(t.Off), cols: cols, rows: rows}
-	m.mv, err = e.kernel("mv_"+t.Type.String(), int32(cols), int32(rows))
-	if err != nil {
-		return _, err
-	}
-	m.mm, err = e.kernel("mm_"+t.Type.String(), int32(cols), int32(rows))
-	if err != nil {
-		return _, err
-	}
-	return m, nil
-}
-
-func (e *const Engine) vec(w metal.Buffer, name string, n int) (metal.Slot, error) {
-	t, err := e.weight(w, name, n, 1)
-	if err != nil {
-		return _, err
-	}
-	if t.Type != gguf.F32 {
-		return _, fmt.Errorf("engine: tensor %s is %s, not f32", name, t.Type.String())
-	}
-	return w.At(t.Off), nil
-}
-
-func freqs(base float64, d int) (metal.Buffer, error) {
-	b, err := metal.NewBuffer(d / 2 * 4)
-	if err != nil {
-		return _, err
-	}
-	p := unsafe.FromAddr[float32](b.Addr())
-	for i := range d / 2 {
-		unsafe(p.Add(i).Store(float32(math.Pow(base, -2*float64(i)/float64(d)))))
-	}
-	return b, nil
-}
-
 // Load opens a model and gets everything ready to run.
 func Load(path string, opt Options) (Engine, error) {
 	if _, err := metal.Open(); err != nil {
 		return _, err
 	}
-	f, err := gguf.Open(path)
+	lib, err := metal.Compile(kernelSource)
 	if err != nil {
 		return _, err
 	}
-	c, err := config(&f)
+	src, err := open(path, lib)
 	if err != nil {
 		return _, err
 	}
-	emb := &f.Tensors["token_embd.weight"]
+	c, err := config(&src.file)
+	if err != nil {
+		return _, err
+	}
+	emb := &src.file.Tensors["token_embd.weight"]
 	if emb == nil {
 		return _, errors.New("engine: the model has no token_embd.weight")
 	}
@@ -211,42 +141,50 @@ func Load(path string, opt Options) (Engine, error) {
 	if opt.Batch <= 0 {
 		opt.Batch = 512
 	}
-	lib, err := metal.Compile(kernelSource)
-	if err != nil {
+	e := Engine{Cfg: c, Opt: opt, src: move src}
+	if err := e.setup(et); err != nil {
 		return _, err
 	}
-	w, err := unsafe(metal.Wrap(f.Addr(), f.Mapped()))
-	if err != nil {
-		return _, err
-	}
-	e := Engine{Cfg: c, Opt: opt, file: move f, lib: lib}
-	if err := e.setup(w, et); err != nil {
-		return _, err
+	if opt.Draft != "" {
+		d, err := loadDraft(opt.Draft, &e)
+		if err != nil {
+			return _, err
+		}
+		fr, err := freqs(d.cfg.RopeBase, d.cfg.HeadDim)
+		if err != nil {
+			return _, err
+		}
+		e.draftFreq = fr.At(0)
+		e.draft = Box(move d)
 	}
 	return e, nil
 }
 
-func (e *Engine) setup(w metal.Buffer, et gguf.Type) error {
+func (e *Engine) setup(et gguf.Type) error {
+	w := e.src.w
 	c := e.Cfg
 	var err error
 	d := c.HeadDim
 	qd, kd := c.Heads*d, c.KVHeads*d
-	et2, err := e.weight(w, "token_embd.weight", c.Dim, c.Vocab)
+	et2, err := e.src.weight("token_embd.weight", c.Dim, c.Vocab)
 	if err != nil {
 		return err
 	}
 	e.embAt = w.At(et2.Off)
-	if e.embK, err = e.kernel("embed_"+et.String(), int32(c.Dim)); err != nil {
+	if e.embScale, err = e.src.scale("token_embd.weight"); err != nil {
+		return err
+	}
+	if e.embK, err = e.src.kernel("embed_"+et.String(), int32(c.Dim)); err != nil {
 		return err
 	}
 	outName := "output.weight"
-	if &e.file.Tensors[outName] == nil {
+	if &e.src.file.Tensors[outName] == nil {
 		outName = "token_embd.weight"
 	}
-	if e.out, err = e.mat(w, outName, c.Dim, c.Vocab); err != nil {
+	if e.out, err = e.src.mat(outName, c.Dim, c.Vocab); err != nil {
 		return err
 	}
-	if e.outNorm, err = e.vec(w, "output_norm.weight", c.Dim); err != nil {
+	if e.outNorm, err = e.src.vec("output_norm.weight", c.Dim); err != nil {
 		return err
 	}
 	pairs := int32(0)
@@ -256,47 +194,47 @@ func (e *Engine) setup(w metal.Buffer, et gguf.Type) error {
 		addMode = 3
 	}
 	dim := int32(c.Dim)
-	if e.kNormIn, err = e.kernel("norm", dim, 0); err != nil {
+	if e.kNormIn, err = e.src.kernel("norm", dim, 0); err != nil {
 		return err
 	}
-	if e.kNormAdd, err = e.kernel("norm", dim, addMode); err != nil {
+	if e.kNormAdd, err = e.src.kernel("norm", dim, addMode); err != nil {
 		return err
 	}
-	if e.kNormEmb, err = e.kernel("norm", dim, 4); err != nil {
+	if e.kNormEmb, err = e.src.kernel("norm", dim, 4); err != nil {
 		return err
 	}
-	if e.kQ, err = e.kernel("qknorm", int32(d), int32(c.Heads), pairs, 0); err != nil {
+	if e.kQ, err = e.src.kernel("qknorm", int32(d), int32(c.Heads), pairs, 0); err != nil {
 		return err
 	}
-	if e.kK, err = e.kernel("qknorm", int32(d), int32(c.KVHeads), pairs, 1); err != nil {
+	if e.kK, err = e.src.kernel("qknorm", int32(d), int32(c.KVHeads), pairs, 1); err != nil {
 		return err
 	}
-	if e.kV, err = e.kernel("vstore", int32(d), int32(c.KVHeads)); err != nil {
+	if e.kV, err = e.src.kernel("vstore", int32(d), int32(c.KVHeads)); err != nil {
 		return err
 	}
-	if e.kAct, err = e.kernel("swiglu"); err != nil {
+	if e.kAct, err = e.src.kernel("swiglu"); err != nil {
 		return err
 	}
-	if e.kArg, err = e.kernel("argmax"); err != nil {
+	if e.kArg, err = e.src.kernel("argmax"); err != nil {
 		return err
 	}
 	gated := int32(0)
 	if c.Muse {
 		gated = 1
 	}
-	full, err := e.kernel("attn", int32(d), int32(c.Heads), int32(c.KVHeads), 0, gated)
+	full, err := e.src.kernel("attn", int32(d), int32(c.Heads), int32(c.KVHeads), 0, gated)
 	if err != nil {
 		return err
 	}
-	win, err := e.kernel("attn", int32(d), int32(c.Heads), int32(c.KVHeads), int32(c.Window), gated)
+	win, err := e.src.kernel("attn", int32(d), int32(c.Heads), int32(c.KVHeads), int32(c.Window), gated)
 	if err != nil {
 		return err
 	}
-	fullm, err := e.kernel("attnm", int32(d), int32(c.Heads), int32(c.KVHeads), 0, gated)
+	fullm, err := e.src.kernel("attnm", int32(d), int32(c.Heads), int32(c.KVHeads), 0, gated)
 	if err != nil {
 		return err
 	}
-	winm, err := e.kernel("attnm", int32(d), int32(c.Heads), int32(c.KVHeads), int32(c.Window), gated)
+	winm, err := e.src.kernel("attnm", int32(d), int32(c.Heads), int32(c.KVHeads), int32(c.Window), gated)
 	if err != nil {
 		return err
 	}
@@ -308,13 +246,19 @@ func (e *Engine) setup(w metal.Buffer, et gguf.Type) error {
 	if err != nil {
 		return err
 	}
+	if c.Muse {
+		// Layers that see everything do not rotate.
+		if fr, err = metal.NewBuffer(d / 2 * 4); err != nil {
+			return err
+		}
+	}
 	per := c.KVHeads * d * e.Opt.Context * 2
 	cache, err := metal.NewBuffer(per * 2 * c.Layers)
 	if err != nil {
 		return err
 	}
 	var pattern Vec[float64]
-	if p := &e.file.Meta[c.Arch+".attention.sliding_window_pattern"]; p != nil {
+	if p := &e.src.file.Meta[c.Arch+".attention.sliding_window_pattern"]; p != nil {
 		if len(p.Nums) > 0 {
 			pattern = slices.Clone(p.Nums)
 		} else {
@@ -333,47 +277,47 @@ func (e *Engine) setup(w metal.Buffer, et gguf.Type) error {
 		}
 		l.kc = cache.At(per * 2 * i)
 		l.vc = cache.At(per * (2*i + 1))
-		if l.q, err = e.mat(w, n("attn_q"), c.Dim, qd); err != nil {
+		if l.q, err = e.src.mat(n("attn_q"), c.Dim, qd); err != nil {
 			return err
 		}
-		if l.k, err = e.mat(w, n("attn_k"), c.Dim, kd); err != nil {
+		if l.k, err = e.src.mat(n("attn_k"), c.Dim, kd); err != nil {
 			return err
 		}
-		if l.v, err = e.mat(w, n("attn_v"), c.Dim, kd); err != nil {
+		if l.v, err = e.src.mat(n("attn_v"), c.Dim, kd); err != nil {
 			return err
 		}
-		if l.o, err = e.mat(w, n("attn_output"), qd, c.Dim); err != nil {
+		if l.o, err = e.src.mat(n("attn_output"), qd, c.Dim); err != nil {
 			return err
 		}
-		if l.ffGate, err = e.mat(w, n("ffn_gate"), c.Dim, c.FF); err != nil {
+		if l.ffGate, err = e.src.mat(n("ffn_gate"), c.Dim, c.FF); err != nil {
 			return err
 		}
-		if l.ffUp, err = e.mat(w, n("ffn_up"), c.Dim, c.FF); err != nil {
+		if l.ffUp, err = e.src.mat(n("ffn_up"), c.Dim, c.FF); err != nil {
 			return err
 		}
-		if l.ffDown, err = e.mat(w, n("ffn_down"), c.FF, c.Dim); err != nil {
+		if l.ffDown, err = e.src.mat(n("ffn_down"), c.FF, c.Dim); err != nil {
 			return err
 		}
-		if l.attnNorm, err = e.vec(w, n("attn_norm"), c.Dim); err != nil {
+		if l.attnNorm, err = e.src.vec(n("attn_norm"), c.Dim); err != nil {
 			return err
 		}
-		if l.ffNorm, err = e.vec(w, n("ffn_norm"), c.Dim); err != nil {
+		if l.ffNorm, err = e.src.vec(n("ffn_norm"), c.Dim); err != nil {
 			return err
 		}
-		if l.qNorm, err = e.vec(w, n("attn_q_norm"), d); err != nil {
+		if l.qNorm, err = e.src.vec(n("attn_q_norm"), d); err != nil {
 			return err
 		}
-		if l.kNorm, err = e.vec(w, n("attn_k_norm"), d); err != nil {
+		if l.kNorm, err = e.src.vec(n("attn_k_norm"), d); err != nil {
 			return err
 		}
 		if c.Muse {
-			if l.gate, err = e.mat(w, n("attn_gate"), c.Dim, qd); err != nil {
+			if l.gate, err = e.src.mat(n("attn_gate"), c.Dim, qd); err != nil {
 				return err
 			}
-			if l.attnPost, err = e.vec(w, n("post_attention_norm"), c.Dim); err != nil {
+			if l.attnPost, err = e.src.vec(n("post_attention_norm"), c.Dim); err != nil {
 				return err
 			}
-			if l.ffPost, err = e.vec(w, n("post_ffw_norm"), c.Dim); err != nil {
+			if l.ffPost, err = e.src.vec(n("post_ffw_norm"), c.Dim); err != nil {
 				return err
 			}
 		}
@@ -413,6 +357,8 @@ func (e *Engine) setup(w metal.Buffer, et gguf.Type) error {
 	rows := 1
 	if e.Opt.AllLogits {
 		rows = e.Opt.Batch
+	} else if e.Opt.Draft != "" {
+		rows = 32
 	}
 	if e.logits, err = metal.NewBuffer(rows * c.Vocab * 4); err != nil {
 		return err
@@ -420,22 +366,29 @@ func (e *Engine) setup(w metal.Buffer, et gguf.Type) error {
 	if e.toks, err = metal.NewBuffer((e.Opt.Context + 8) * 4); err != nil {
 		return err
 	}
-	all := [...]metal.Buffer{w, cache, fr, frs, e.x, e.h, e.y, e.g, e.u, e.q, e.a, e.gt, e.k, e.v, e.logits, e.toks}
+	if e.best, err = metal.NewBuffer(e.Opt.Batch * 4); err != nil {
+		return err
+	}
+	all := [...]metal.Buffer{e.best, w, cache, fr, frs, e.x, e.h, e.y, e.g, e.u, e.q, e.a, e.gt, e.k, e.v, e.logits, e.toks}
 	metal.Resident(all[:])
 	return nil
 }
 
 
 // mul records y = W x for n rows of x.
-const mvGroups = 4 // simdgroups of a mat-vec threadgroup
+const mvGroups = 2 // simdgroups of a mat-vec threadgroup
 
 func mul(c *metal.Cmd, m *const mat, n int, x metal.Slot, y metal.Slot) {
-	args := [...]int32{int32(n)}
+	args := [...]int32{int32(n), bits(m.scale)}
 	if n == 1 {
-		c.Dispatch(m.mv, metal.Grid{X: ceil(m.rows, 8*mvGroups), Threads: 32 * mvGroups}, 0, args[:], m.at, x, y)
+		c.Dispatch(m.mv, metal.Grid{X: ceil(m.rows, 4*mvGroups), Threads: 32 * mvGroups}, 0, args[:], m.at, x, y)
 		return
 	}
-	c.Dispatch(m.mm, metal.Grid{X: ceil(n, 128), Y: ceil(m.rows, 64), Threads: 128}, 4096, args[:], m.at, x, y)
+	i := 0
+	for i < 3 && n > rowsOf(i) {
+		i++
+	}
+	c.Dispatch(m.mm[i], metal.Grid{X: ceil(n, rowsOf(i)), Y: ceil(m.rows, 64), Threads: 128}, 4096, args[:], m.at, x, y)
 }
 
 // What encode leaves in the logits buffer.
@@ -455,9 +408,10 @@ func (e *const Engine) encode(c *metal.Cmd, pos int, n int, w want) {
 	na := [...]int32{bits(cf.Eps), bits(1e-8)}
 	tg := metal.Grid{Threads: 256}
 	normMem := 128
-	sa := [...]int32{int32(pos), bits(cf.Eps), int32(e.Opt.Context), int32(n)}
+	sa := [...]int32{int32(pos), bits(cf.Eps), int32(e.Opt.Context), int32(n), 0}
 
-	c.Dispatch(e.embK, metal.Grid{X: ceil(cf.Dim, 512), Y: n, Threads: 32}, 0, sa[:], e.embAt, e.toks.At(pos*4), x)
+	ea := [...]int32{0, bits(e.embScale)}
+	c.Dispatch(e.embK, metal.Grid{X: ceil(cf.Dim, 512), Y: n, Threads: 32}, 0, ea[:], e.embAt, e.toks.At(pos*4), x)
 	c.Barrier()
 	tg.X = n
 	first := e.kNormIn
@@ -476,6 +430,9 @@ func (e *const Engine) encode(c *metal.Cmd, pos int, n int, w want) {
 		}
 		hq := h.Add(r * cf.Dim * 4)
 		xq := x.Add(r * cf.Dim * 4)
+		if e.draft != nil {
+			e.draft.tap(c, i, n, x)
+		}
 		mul(c, &l.k, n, h, e.k.At(0))
 		mul(c, &l.v, n, h, e.v.At(0))
 		if !(last && w == wantNone) {
@@ -537,7 +494,7 @@ func (e *const Engine) check(pos int, n int) error {
 	return nil
 }
 
-func (e *Engine) put(tokens []const int32, pos int) error {
+func (e *const Engine) put(tokens []const int32, pos int) error {
 	if err := e.check(pos, len(tokens)); err != nil {
 		return err
 	}
@@ -595,11 +552,20 @@ type Stats struct {
 	Tokens        int
 	Seconds       float64
 	GPUSeconds    float64
+	Spec          Spec
 }
 
+// argmax records the greedy choice after the last token, for position pos.
 func (e *const Engine) argmax(c *metal.Cmd, pos int) {
 	args := [...]int32{int32(e.Cfg.Vocab)}
 	c.Dispatch(e.kArg, metal.Grid{X: 1, Threads: 1024}, 32*8, args[:], e.logits.At(0), e.toks.At(pos*4))
+}
+
+// Speculative statistics of a generation.
+type Spec struct {
+	Rounds   int
+	Drafted  int
+	Accepted int
 }
 
 const ahead = 3 // command buffers in flight
@@ -613,6 +579,9 @@ func (e *Engine) Generate(prompt []const int32, pos int, n int, f func(t int32) 
 	s := Stats{Prompt: len(prompt)}
 	if err := e.put(prompt, pos); err != nil {
 		return _, err
+	}
+	if e.draft != nil {
+		return e.speculate(prompt, pos, n, f)
 	}
 	n = min(n, e.Opt.Context-pos-len(prompt)+1)
 	t0 := metal.Now()
@@ -689,7 +658,7 @@ func (e *const Engine) Profile(pos int, n int) error {
 	total := 0.0
 	err := c.Profile(reps, func(k metal.Kernel, count int, t float64) {
 		what := "?"
-		for key, x := range e.kernels {
+		for key, x := range e.src.kernels {
 			if x.Is(k) {
 				what = key
 			}
@@ -699,4 +668,129 @@ func (e *const Engine) Profile(pos int, n int) error {
 	})
 	fmt.Printf("total %.3f ms\n", total*1e3)
 	return err
+}
+
+// MulBench times the largest matrix with 1, 2, 4, … rows.
+func (e *const Engine) MulBench() error {
+	big := &e.out
+	if e.layers[0].ffDown.cols*e.layers[0].ffDown.rows > 1<<26 {
+		big = &e.layers[0].ffUp
+	}
+	out, err := metal.NewBuffer(big.rows * 512 * 4)
+	if err != nil {
+		return err
+	}
+	for n := 1; n <= 512; n *= 2 {
+		best := 1e9
+		for range 6 {
+			c := metal.Begin()
+			for range 4 {
+				mul(&c, big, n, e.x.At(0), out.At(0))
+				c.Barrier()
+			}
+			c.Commit()
+			t, err := c.Wait()
+			if err != nil {
+				return err
+			}
+			best = min(best, t/4)
+		}
+		w := float64(big.cols) * float64(big.rows)
+		fmt.Printf("%4d rows: %9.1f us, %6.1f G weights/s, %6.2f T mul/s\n", n, best*1e6, w/best/1e9, w*float64(n)/best/1e12)
+	}
+	return nil
+}
+
+// speculate is Generate with the draft model. Every token given to f is the
+// large model's own greedy choice: the draft only decides how many of them
+// one pass finds.
+func (e *const Engine) speculate(prompt []const int32, pos int, n int, f func(t int32) bool) (Stats, error) {
+	if e.draft == nil {
+		return _, errors.New("engine: no draft")
+	}
+	var d *const Draft = &e.draft
+	s := Stats{Prompt: len(prompt)}
+	// Room for a whole block past the last token.
+	n = min(n, e.Opt.Context-pos-len(prompt)-d.block)
+	t0 := metal.Now()
+	va := [...]int32{int32(e.Cfg.Vocab)}
+	for i := 0; i < len(prompt); i += e.Opt.Batch {
+		m := min(e.Opt.Batch, len(prompt)-i)
+		c := metal.Begin()
+		if i+m < len(prompt) {
+			e.encode(&c, pos+i, m, wantNone)
+		} else {
+			e.encode(&c, pos+i, m, wantLast)
+			c.Barrier()
+			e.argmax(&c, pos+len(prompt))
+		}
+		c.Barrier()
+		d.absorb(&c, e.draftFreq, pos+i, m)
+		c.Commit()
+		if _, err := c.Wait(); err != nil {
+			return _, err
+		}
+	}
+	t1 := metal.Now()
+	s.PromptSeconds = t1 - t0
+	at := pos + len(prompt) // position of the newest token, not evaluated yet
+	last := unsafe(e.tok(at).Load())
+	if n <= 0 || !f(last) {
+		return s, nil
+	}
+	s.Tokens = 1
+	fresh := 0 // rows of features the draft has not absorbed, which end before at
+	var guess [32]int32
+	var conf [32]float32
+	for stop := false; s.Tokens < n && !stop; {
+		c := metal.Begin()
+		if fresh > 0 {
+			d.absorb(&c, e.draftFreq, at-fresh, fresh)
+		}
+		tk := unsafe.FromAddr[int32](d.toks.Addr())
+		unsafe(tk.Store(last))
+		for i := 1; i < d.block; i++ {
+			unsafe(tk.Add(i).Store(d.mask))
+		}
+		d.guess(&c, e, at)
+		c.Commit()
+		g, err := c.Wait()
+		if err != nil {
+			return _, err
+		}
+		s.GPUSeconds += g
+		m := d.choose(last, guess[:d.block-1], conf[:])
+		for i := range m {
+			unsafe(e.tok(at + 1 + i).Store(guess[i]))
+		}
+		c = metal.Begin()
+		e.encode(&c, at, m+1, wantAll)
+		c.Barrier()
+		c.Dispatch(e.kArg, metal.Grid{X: m + 1, Threads: 1024}, 32*8, va[:], e.logits.At(0), e.best.At(0))
+		c.Commit()
+		g, err = c.Wait()
+		if err != nil {
+			return _, err
+		}
+		s.GPUSeconds += g
+		best := unsafe.FromAddr[int32](e.best.Addr())
+		ok := 0
+		for ok < m && unsafe(best.At(ok)) == guess[ok] {
+			ok++
+		}
+		s.Spec.Rounds++
+		s.Spec.Drafted += m
+		s.Spec.Accepted += ok
+		// The guesses that held, and the large model's token after them.
+		for i := 0; i <= ok && s.Tokens < n && !stop; i++ {
+			last = unsafe(best.At(i))
+			unsafe(e.tok(at + 1 + i).Store(last))
+			stop = !f(last)
+			s.Tokens++
+		}
+		fresh = ok + 1
+		at += ok + 1
+	}
+	s.Seconds = metal.Now() - t1
+	return s, nil
 }

@@ -191,8 +191,22 @@ struct F16 {
     }
 };
 
+struct BF16 {
+    static constexpr constant int SPAN = 16, BYTES = 32, STEP = 32;
+    using X = F16::X;
+    static X load(device const float * x, short j) { return F16::load(x, j); }
+    static float4 f4(device const uchar * b, short i) { return float4(as_type<bfloat4>(*(device const ushort4 *)(b + 8*i))); }
+    static float dot(device const uchar * b, short j, thread const X & x) {
+        return metal::dot(f4(b, 0), x.a[0]) + metal::dot(f4(b, 1), x.a[1]) + metal::dot(f4(b, 2), x.a[2]) + metal::dot(f4(b, 3), x.a[3]);
+    }
+    static float4x4 deq16(device const uchar * row, int k) {
+        row += k * 2;
+        return float4x4(f4(row, 0), f4(row, 1), f4(row, 2), f4(row, 3));
+    }
+};
+
 // ---- mat-vec: y = W x ----------------------------------------------------------
-// constants: 0 cols, 1 rows
+// constants: 0 cols, 1 rows; a[1] as below
 
 constant int FC0 [[function_constant(0)]];
 constant int FC1 [[function_constant(1)]];
@@ -201,7 +215,7 @@ constant int FC3 [[function_constant(3)]];
 constant int FC4 [[function_constant(4)]];
 
 #ifndef MVR
-#define MVR 8
+#define MVR 4
 #endif
 constant short MV_ROWS = MVR;
 
@@ -229,7 +243,7 @@ kernel void mv(device const uchar * w [[buffer(0)]],
     }
     float out[MV_ROWS];
     UNROLL for (short r = 0; r < MV_ROWS; r++) out[r] = simd_sum(acc[r]);
-    if (lane < MV_ROWS) y[first + lane] = out[lane];
+    if (lane < MV_ROWS) y[first + lane] = out[lane] * as_type<float>(a[1]);
 }
 
 #define MV(name, W) template [[host_name("mv_" name)]] kernel void mv<W>(device const uchar *, device const float *, device float *, constant int *, uint, ushort, ushort, ushort);
@@ -238,13 +252,16 @@ MV("q6_k", Q6K)
 MV("nvfp4", NVF)
 MV("q8_0", Q80)
 MV("f16", F16)
+MV("bf16", BF16)
 
 // ---- mat-mat: Y[n][rows] = X[n][cols] W^T, on the neural accelerators ----------
-// constants: 0 cols, 1 rows; a[0] = n
+// constants: 0 cols, 1 rows; a[0] = n, a[1] a scale of the whole matrix (float bits)
 
-constant int MM_R = 64, MM_N = 128, MM_K = 32;
+constant int MM_R = 64, MM_K = 32;
 
-template<typename W>
+// MM_N rows of X are multiplied at a time: few for the short batches of
+// speculative decoding, many for prompts.
+template<typename W, int MM_N>
 kernel void mm(device const uchar * w [[buffer(0)]],
                device       float * x [[buffer(1)]],
                device       float * y [[buffer(2)]],
@@ -278,20 +295,23 @@ kernel void mm(device const uchar * w [[buffer(0)]],
         op.run(xt, wt, c);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    UNROLL for (ushort i = 0; i < c.get_capacity(); i++) c[i] *= as_type<float>(a[1]);
     tensor<device float, dextents<int, 2>, tensor_inline> yt(
         y + (long)n0 * FC1 + r0, dextents<int, 2>(min(MM_R, FC1 - r0), min(MM_N, n - n0)), array<int, 2>({1, FC1}));
     c.store(yt);
 }
 
-#define MM(name, W) template [[host_name("mm_" name)]] kernel void mm<W>(device const uchar *, device float *, device float *, constant int *, threadgroup half *, uint2, ushort);
+#define MM1(name, W, N) template [[host_name("mm" #N "_" name)]] kernel void mm<W, N>(device const uchar *, device float *, device float *, constant int *, threadgroup half *, uint2, ushort);
+#define MM(name, W) MM1(name, W, 16) MM1(name, W, 32) MM1(name, W, 64) MM1(name, W, 128)
 MM("q4_k", Q4K)
 MM("q6_k", Q6K)
 MM("nvfp4", NVF)
 MM("q8_0", Q80)
 MM("f16", F16)
+MM("bf16", BF16)
 
 // ---- embedding lookup ----------------------------------------------------------
-// constants: 0 cols
+// constants: 0 cols; a[1] a scale of the whole matrix
 
 template<typename W>
 kernel void embed(device const uchar * w [[buffer(0)]],
@@ -304,7 +324,7 @@ kernel void embed(device const uchar * w [[buffer(0)]],
     device const uchar * row = w + (long)tok[tg.y] * stride;
     const int k = (tg.x * 32 + lane) * 16;
     if (k >= FC0) return;
-    const float4x4 m = W::deq16(row, k);
+    const float4x4 m = W::deq16(row, k) * as_type<float>(a[1]);
     device packed_float4 * o = (device packed_float4 *)(y + (long)tg.y * FC0 + k);
     UNROLL for (short i = 0; i < 4; i++) o[i] = m[i];
 }
@@ -314,6 +334,7 @@ EMBED("q6_k", Q6K)
 EMBED("nvfp4", NVF)
 EMBED("q8_0", Q80)
 EMBED("f16", F16)
+EMBED("bf16", BF16)
 
 // ---- normalization ---------------------------------------------------------------
 // One threadgroup per token.
@@ -492,7 +513,7 @@ kernel void attn(device const float * q [[buffer(0)]],
 // ---- attention of many queries, on the neural accelerators ------------------------------
 // One threadgroup per head and 32 tokens. The keys go by 64 at a time: scores by one
 // matmul, a running softmax, values by another. Constants and arguments as attn;
-// a[3] is the number of tokens.
+// a[3] is the number of tokens; a[4] says that they all see each other.
 
 constant int AM_Q = 32, AM_K = 64;
 
@@ -510,7 +531,8 @@ kernel void attnm(device const float * q [[buffer(0)]],
     using namespace mpp::tensor_ops;
     const int d = FC0, n = a[3], n0 = tg.y * AM_Q;
     const int kh = tg.x / (FC1 / FC2);
-    const int p0 = a[0] + n0, p1 = a[0] + min(n, n0 + AM_Q) - 1;
+    const int p0 = a[0] + n0, end = a[0] + n - 1;
+    const int p1 = a[4] ? end : a[0] + min(n, n0 + AM_Q) - 1;
     kc += (long)kh * a[2] * d;
     vc += (long)kh * a[2] * d;
     threadgroup half  * qt = mem;                                          // AM_Q × d
@@ -553,7 +575,7 @@ kernel void attnm(device const float * q [[buffer(0)]],
             const int pos = p0 + row;
             float2 v = *(threadgroup const float2 *)(st + row * AM_K + lane * 2) * scale;
             const int2 at = k + lane * 2 + int2(0, 1);
-            v = select(v, float2(-INFINITY), at > pos);
+            v = select(v, float2(-INFINITY), at > (a[4] ? end : pos));
             if (FC3) v = select(v, float2(-INFINITY), at <= pos - FC3);
             const float old = top[row];
             const float m = max(old, simd_max(max(v.x, v.y)));
@@ -591,16 +613,18 @@ kernel void swiglu(device const float4 * g [[buffer(0)]],
 }
 
 // ---- greedy choice -------------------------------------------------------------------------
-// One threadgroup; the lowest index wins a tie. a[0] vocabulary size
+// One threadgroup per row; the lowest index wins a tie. a[0] vocabulary size
 kernel void argmax(device const float * l [[buffer(0)]],
                    device       int   * tok [[buffer(1)]],
                    constant int * a [[buffer(2)]],
                    threadgroup float2 * part [[threadgroup(0)]],
+                   uint row [[threadgroup_position_in_grid]],
                    ushort t [[thread_index_in_threadgroup]],
                    ushort nt [[threads_per_threadgroup]],
                    ushort sg [[simdgroup_index_in_threadgroup]],
                    ushort nsg [[simdgroups_per_threadgroup]],
                    ushort lane [[thread_index_in_simdgroup]]) {
+    l += (long)row * a[0];
     float best = -INFINITY; int at = 0x7fffffff;
     for (int i = t; i < a[0]; i += nt) if (l[i] > best) { best = l[i]; at = i; }
     float m = simd_max(best);
@@ -612,5 +636,76 @@ kernel void argmax(device const float * l [[buffer(0)]],
         const int j = as_type<int>(part[s].y);
         if (part[s].x > m || (part[s].x == m && j < i)) { m = part[s].x; i = j; }
     }
-    tok[0] = i;
+    tok[row] = i;
+}
+
+// ---- the DFlash2 draft model -----------------------------------------------------------------
+
+// Copies the residual of n rows into tap k of the features.
+// a: width, taps, k, n
+kernel void tap(device const float4 * x [[buffer(0)]],
+                device       float4 * f [[buffer(1)]],
+                constant int * a [[buffer(2)]],
+                uint i [[thread_position_in_grid]]) {
+    const int w = a[0] / 4, r = i / w;
+    if (r >= a[3]) return;
+    f[((long)r * a[1] + a[2]) * w + i % w] = x[i];
+}
+
+// y[t] = sum over s of (dyn[t][side][s][group] + base[side][s]) * x[t-s], where
+// tokens before the block are zero.
+// a: width, taps, group size, side, n
+kernel void conv(device const float4 * x [[buffer(0)]],
+                 device       float4 * y [[buffer(1)]],
+                 device const float  * dyn [[buffer(2)]],
+                 device const float4 * base [[buffer(3)]],
+                 constant int * a [[buffer(4)]],
+                 uint i [[thread_position_in_grid]]) {
+    const int w = a[0] / 4, t = i / w, c = i % w, groups = a[0] / a[2];
+    if (t >= a[4]) return;
+    dyn += (long)t * 2 * a[1] * groups + a[3] * a[1] * groups + c * 4 / a[2];
+    base += a[3] * a[1] * w + c;
+    float4 v = 0;
+    for (int s = 0; s < a[1] && s <= t; s++) v += (dyn[s * groups] + base[s * w]) * x[i - s * w];
+    y[i] = v;
+}
+
+// The best 16 of each row of logits, best first. One threadgroup of 128 per row.
+// a[0] vocabulary size
+kernel void top16(device const float * l [[buffer(0)]],
+                  device       int   * id [[buffer(1)]],
+                  device       float * val [[buffer(2)]],
+                  constant int * a [[buffer(3)]],
+                  threadgroup float2 * part [[threadgroup(0)]],
+                  uint row [[threadgroup_position_in_grid]],
+                  ushort t [[thread_index_in_threadgroup]],
+                  ushort sg [[simdgroup_index_in_threadgroup]],
+                  ushort lane [[thread_index_in_simdgroup]]) {
+    l += (long)row * a[0];
+    float v[16]; int at[16];
+    UNROLL for (short i = 0; i < 16; i++) { v[i] = -INFINITY; at[i] = 0x7fffffff; }
+    for (int i = t; i < a[0]; i += 128) {
+        const float x = l[i];
+        if (!(x > v[15])) continue;
+        short j = 15;
+        for (; j > 0 && x > v[j - 1]; j--) { v[j] = v[j - 1]; at[j] = at[j - 1]; }
+        v[j] = x; at[j] = i;
+    }
+    short next = 0;
+    for (short k = 0; k < 16; k++) {
+        const float x = next < 16 ? v[next] : -INFINITY;
+        const int i = next < 16 ? at[next] : 0x7fffffff;
+        const float m = simd_max(x);
+        const int mi = simd_min(x == m ? i : 0x7fffffff);
+        if (lane == 0) part[sg] = float2(m, as_type<float>(mi));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float bv = part[0].x; int bi = as_type<int>(part[0].y);
+        for (short s = 1; s < 4; s++) {
+            const int j = as_type<int>(part[s].y);
+            if (part[s].x > bv || (part[s].x == bv && j < bi)) { bv = part[s].x; bi = j; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (i == bi) next++;
+        if (t == 0) { id[row * 16 + k] = bi; val[row * 16 + k] = bv; }
+    }
 }

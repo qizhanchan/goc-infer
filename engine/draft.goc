@@ -1,0 +1,376 @@
+package engine
+
+import (
+	"errors"
+	"fmt"
+	"math"
+
+	"github.com/qizhanchan/goc-infer/gguf"
+	"github.com/qizhanchan/goc-infer/metal"
+)
+
+// A Draft is a DFlash2 model: it guesses a block of tokens at once from what
+// the large model computed for the tokens before. Its keys and values come
+// from the large model's residuals ("features"); the block itself is the
+// newest token followed by masks, which all see each other. A selector then
+// picks one of 16 candidates per position, given the one before.
+type Draft struct {
+	src     source
+	cfg     Config
+	ctx     int
+	block   int
+	mask    int32
+	taps    Vec[int]
+	kernel  int
+	group   int
+	rank    int
+	layers  Vec[draftLayer]
+	fc      mat
+	fcNorm  metal.Slot
+	outNorm metal.Slot
+	hidden  mat
+	prev    int // offsets of the codebooks
+	succ    int
+
+	kTap, kConv, kTop, kNorm, kAdd, kQ, kK, kV, kAct, kAttn metal.Kernel
+
+	feat, c, x, h, h2, y, y2, dyn, g, u, q, a, k, v metal.Buffer
+	gate, ids, vals                                 metal.Buffer
+	toks                                            metal.Buffer
+}
+
+type draftLayer struct {
+	q, k, v, o, ffGate, ffUp, ffDown, attnConv, ffConv mat
+	attnNorm, ffNorm, qNorm, kNorm                     metal.Slot
+	attnBase, ffBase                                   metal.Slot
+	kc, vc                                             metal.Slot
+}
+
+const topK = 16
+
+func loadDraft(path string, e *const Engine) (Draft, error) {
+	src, err := open(path, e.src.lib)
+	if err != nil {
+		return _, err
+	}
+	var f *const gguf.File = &src.file
+	if a := f.Str("general.architecture"); a != "dflash" {
+		return _, fmt.Errorf("engine: %s is a %q model, not a draft", path, a)
+	}
+	c := Config{Arch: "dflash"}
+	c.Layers = f.Int("dflash.block_count", 0)
+	c.Dim = f.Int("dflash.embedding_length", 0)
+	c.FF = f.Int("dflash.feed_forward_length", 0)
+	c.Heads = f.Int("dflash.attention.head_count", 0)
+	c.KVHeads = f.Int("dflash.attention.head_count_kv", 0)
+	c.HeadDim = f.Int("dflash.attention.key_length", 0)
+	c.Eps = float32(f.Float("dflash.attention.layer_norm_rms_epsilon", 1e-5))
+	c.RopeBase = f.Float("dflash.rope.freq_base", 10000)
+	c.Window = f.Int("dflash.attention.sliding_window", 0)
+	c.LogitScale = float32(f.Float("dflash.logit_scale", 1))
+	c.SoftCap = float32(f.Float("dflash.final_logit_softcapping", 0))
+	taps := Vec[int]{}
+	if p := &f.Meta["dflash.target_layers"]; p != nil {
+		for _, x := range p.Nums {
+			taps = append(taps, int(x))
+		}
+	}
+	block := f.Int("dflash.block_size", 0)
+	kernel, group := f.Int("dflash.conv_kernel_size", 0), f.Int("dflash.conv_group_size", 0)
+	rank := f.Int("dflash.selector_rank", 0)
+	mask := int32(f.Int("tokenizer.ggml.mask_token_id", -1))
+	if c.Dim != e.Cfg.Dim || len(taps) == 0 || c.Layers <= 0 || c.HeadDim <= 0 || block < 8 || block > 32 ||
+		kernel <= 0 || group%4 != 0 || group <= 0 || rank <= 0 || mask < 0 || int(mask) >= e.Cfg.Vocab || f.Int("dflash.selector_top_k", 0) != topK {
+		return _, errors.New("engine: the draft model does not fit the large one")
+	}
+	prev, succ := &f.Tensors["selector_predecessor.weight"], &f.Tensors["selector_successor.weight"]
+	if prev == nil || succ == nil || prev.Type != gguf.BF16 || succ.Type != gguf.BF16 ||
+		prev.Cols != rank || succ.Cols != rank || prev.Rows != e.Cfg.Vocab || succ.Rows != e.Cfg.Vocab {
+		return _, errors.New("engine: the draft model has no usable selector")
+	}
+	po, so := prev.Off, succ.Off
+	d := Draft{src: move src, cfg: c, ctx: e.Opt.Context, block: block, mask: mask, taps: move taps, kernel: kernel, group: group, rank: rank, prev: po, succ: so}
+	if err := d.setup(e.Opt.Batch); err != nil {
+		return _, err
+	}
+	return d, nil
+}
+
+func (d *Draft) setup(batch int) error {
+	c := d.cfg
+	hd := c.HeadDim
+	qd, kd := c.Heads*hd, c.KVHeads*hd
+	proj := 2 * d.kernel * c.Dim / d.group
+	var err error
+	if d.fc, err = d.src.mat("fc.weight", c.Dim*len(d.taps), c.Dim); err != nil {
+		return err
+	}
+	if d.fcNorm, err = d.src.vec("enc.output_norm.weight", c.Dim); err != nil {
+		return err
+	}
+	if d.outNorm, err = d.src.vec("output_norm.weight", c.Dim); err != nil {
+		return err
+	}
+	if d.hidden, err = d.src.mat("selector_hidden.weight", c.Dim, d.rank); err != nil {
+		return err
+	}
+	per := kd * d.ctx * 2
+	cache, err := metal.NewBuffer(per * 2 * c.Layers)
+	if err != nil {
+		return err
+	}
+	for i := range c.Layers {
+		n := func(x string) string { return fmt.Sprintf("blk.%d.%s", i, x) }
+		l := draftLayer{kc: cache.At(per * 2 * i), vc: cache.At(per * (2*i + 1))}
+		if l.q, err = d.src.mat(n("attn_q.weight"), c.Dim, qd); err != nil {
+			return err
+		}
+		if l.k, err = d.src.mat(n("attn_k.weight"), c.Dim, kd); err != nil {
+			return err
+		}
+		if l.v, err = d.src.mat(n("attn_v.weight"), c.Dim, kd); err != nil {
+			return err
+		}
+		if l.o, err = d.src.mat(n("attn_output.weight"), qd, c.Dim); err != nil {
+			return err
+		}
+		if l.ffGate, err = d.src.mat(n("ffn_gate.weight"), c.Dim, c.FF); err != nil {
+			return err
+		}
+		if l.ffUp, err = d.src.mat(n("ffn_up.weight"), c.Dim, c.FF); err != nil {
+			return err
+		}
+		if l.ffDown, err = d.src.mat(n("ffn_down.weight"), c.FF, c.Dim); err != nil {
+			return err
+		}
+		if l.attnConv, err = d.src.mat(n("attn_conv_proj.weight"), c.Dim, proj); err != nil {
+			return err
+		}
+		if l.ffConv, err = d.src.mat(n("ffn_conv_proj.weight"), c.Dim, proj); err != nil {
+			return err
+		}
+		if l.attnNorm, err = d.src.vec(n("attn_norm.weight"), c.Dim); err != nil {
+			return err
+		}
+		if l.ffNorm, err = d.src.vec(n("ffn_norm.weight"), c.Dim); err != nil {
+			return err
+		}
+		if l.qNorm, err = d.src.vec(n("attn_q_norm.weight"), hd); err != nil {
+			return err
+		}
+		if l.kNorm, err = d.src.vec(n("attn_k_norm.weight"), hd); err != nil {
+			return err
+		}
+		if l.attnBase, err = d.base(n("attn_conv_base")); err != nil {
+			return err
+		}
+		if l.ffBase, err = d.base(n("ffn_conv_base")); err != nil {
+			return err
+		}
+		d.layers = append(d.layers, l)
+	}
+	kernels := [...]struct {
+		k    *metal.Kernel
+		name string
+		c    [5]int32
+		n    int
+	}{
+		{&d.kTap, "tap", {}, 0},
+		{&d.kConv, "conv", {}, 0},
+		{&d.kTop, "top16", {}, 0},
+		{&d.kAct, "swiglu", {}, 0},
+		{&d.kNorm, "norm", {int32(c.Dim), 0, 0, 0, 0}, 2},
+		{&d.kAdd, "norm", {int32(c.Dim), 1, 0, 0, 0}, 2},
+		{&d.kQ, "qknorm", {int32(hd), int32(c.Heads), 0, 0, 0}, 4},
+		{&d.kK, "qknorm", {int32(hd), int32(c.KVHeads), 0, 1, 0}, 4},
+		{&d.kV, "vstore", {int32(hd), int32(c.KVHeads), 0, 0, 0}, 2},
+		{&d.kAttn, "attnm", {int32(hd), int32(c.Heads), int32(c.KVHeads), int32(c.Window), 0}, 5},
+	}
+	for _, k := range kernels {
+		if *k.k, err = d.src.kernel(k.name, k.c[:k.n]...); err != nil {
+			return err
+		}
+	}
+	b := d.block
+	bufs := [...]struct {
+		b *metal.Buffer
+		n int
+	}{
+		{&d.feat, batch * c.Dim * len(d.taps)}, {&d.c, batch * c.Dim}, {&d.k, batch * kd}, {&d.v, batch * kd},
+		{&d.x, b * c.Dim}, {&d.h, b * c.Dim}, {&d.h2, b * c.Dim}, {&d.y, b * c.Dim}, {&d.y2, b * c.Dim}, {&d.dyn, b * proj},
+		{&d.g, b * c.FF}, {&d.u, b * c.FF}, {&d.q, b * qd}, {&d.a, b * qd},
+		{&d.gate, b * d.rank}, {&d.ids, b * topK}, {&d.vals, b * topK}, {&d.toks, b},
+	}
+	all := Vec[metal.Buffer]{d.src.w, cache}
+	for _, x := range bufs {
+		if *x.b, err = metal.NewBuffer(x.n * 4); err != nil {
+			return err
+		}
+		all = append(all, *x.b)
+	}
+	metal.Resident(all)
+	return nil
+}
+
+func (d *const Draft) base(name string) (metal.Slot, error) {
+	t := &d.src.file.Tensors[name]
+	if t == nil || t.Type != gguf.F32 || t.Cols != d.cfg.Dim || t.Rows != d.kernel || t.Depth != 2 {
+		return _, fmt.Errorf("engine: the draft model has no usable %s", name)
+	}
+	return d.src.w.At(t.Off), nil
+}
+
+// tap records the copy of the residual that enters layer i, if it is a feature.
+func (d *const Draft) tap(c *metal.Cmd, i int, n int, x metal.Slot) {
+	for k, t := range d.taps {
+		if t == i {
+			w := d.cfg.Dim
+			a := [...]int32{int32(w), int32(len(d.taps)), int32(k), int32(n)}
+			c.Dispatch(d.kTap, metal.Grid{X: ceil(n*w/4, 256), Threads: 256}, 0, a[:], x, d.feat.At(0))
+		}
+	}
+}
+
+func (d *const Draft) keys(c *metal.Cmd, l *const draftLayer, freq metal.Slot, pos int, n int) {
+	cf := d.cfg
+	sa := [...]int32{int32(pos), bits(cf.Eps), int32(d.ctx), int32(n), 1}
+	c.Dispatch(d.kK, metal.Grid{X: cf.KVHeads, Y: n, Threads: 32}, 0, sa[:], d.k.At(0), l.kNorm, freq, l.kc)
+	c.Dispatch(d.kV, metal.Grid{X: cf.KVHeads, Y: n, Threads: 32}, 0, sa[:], d.v.At(0), l.vc)
+}
+
+// absorb records turning the features of the first n rows of the large
+// model's last batch into keys and values at pos.
+func (d *const Draft) absorb(c *metal.Cmd, freq metal.Slot, pos int, n int) {
+	cf := d.cfg
+	na := [...]int32{bits(cf.Eps), 0}
+	mul(c, &d.fc, n, d.feat.At(0), d.c.At(0))
+	c.Barrier()
+	c.Dispatch(d.kNorm, metal.Grid{X: n, Threads: 256}, 128, na[:], d.c.At(0), d.c.At(0), d.c.At(0), d.fcNorm, d.fcNorm)
+	c.Barrier()
+	for i := range d.layers {
+		l := &d.layers[i]
+		mul(c, &l.k, n, d.c.At(0), d.k.At(0))
+		mul(c, &l.v, n, d.c.At(0), d.v.At(0))
+		c.Barrier()
+		d.keys(c, l, freq, pos, n)
+		c.Barrier()
+	}
+}
+
+func (d *const Draft) conv(c *metal.Cmd, x metal.Buffer, y metal.Buffer, base metal.Slot, side int) {
+	n := d.block * d.cfg.Dim / 4
+	a := [...]int32{int32(d.cfg.Dim), int32(d.kernel), int32(d.group), int32(side), int32(d.block)}
+	c.Dispatch(d.kConv, metal.Grid{X: ceil(n, 256), Threads: 256}, 0, a[:], x.At(0), y.At(0), d.dyn.At(0), base)
+}
+
+// guess records the draft of the block that starts with the newest token, at pos.
+func (d *const Draft) guess(c *metal.Cmd, e *const Engine, pos int) {
+	cf := d.cfg
+	b := d.block
+	na := [...]int32{bits(cf.Eps), 0}
+	ea := [...]int32{0, bits(e.embScale)}
+	tg := metal.Grid{X: b, Threads: 256}
+	sa := [...]int32{int32(pos), bits(cf.Eps), int32(d.ctx), int32(b), 1}
+	x, h, h2, y, y2 := d.x.At(0), d.h.At(0), d.h2.At(0), d.y.At(0), d.y2.At(0)
+	c.Dispatch(e.embK, metal.Grid{X: ceil(cf.Dim, 512), Y: b, Threads: 32}, 0, ea[:], e.embAt, d.toks.At(0), x)
+	c.Barrier()
+	c.Dispatch(d.kNorm, tg, 128, na[:], x, y, h, d.layers[0].attnNorm, d.outNorm)
+	c.Barrier()
+	for i := range d.layers {
+		l := &d.layers[i]
+		mul(c, &l.attnConv, b, h, d.dyn.At(0))
+		c.Barrier()
+		d.conv(c, d.h, d.h2, l.attnBase, 0)
+		c.Barrier()
+		mul(c, &l.q, b, h2, d.q.At(0))
+		mul(c, &l.k, b, h2, d.k.At(0))
+		mul(c, &l.v, b, h2, d.v.At(0))
+		c.Barrier()
+		d.keys(c, l, e.draftFreq, pos, b)
+		c.Dispatch(d.kQ, metal.Grid{X: cf.Heads, Y: b, Threads: 32}, 0, sa[:], d.q.At(0), l.qNorm, e.draftFreq, l.kc)
+		c.Barrier()
+		c.Dispatch(d.kAttn, metal.Grid{X: cf.Heads, Y: ceil(b, 32), Threads: 128}, 32*cf.HeadDim*2+32*64*6+3*32*4, sa[:], d.q.At(0), l.kc, l.vc, d.a.At(0), d.a.At(0))
+		c.Barrier()
+		mul(c, &l.o, b, d.a.At(0), y)
+		c.Barrier()
+		d.conv(c, d.y, d.y2, l.attnBase, 1)
+		c.Barrier()
+		c.Dispatch(d.kAdd, tg, 128, na[:], x, y2, h, l.ffNorm, l.ffNorm)
+		c.Barrier()
+		mul(c, &l.ffConv, b, h, d.dyn.At(0))
+		c.Barrier()
+		d.conv(c, d.h, d.h2, l.ffBase, 0)
+		c.Barrier()
+		mul(c, &l.ffGate, b, h2, d.g.At(0))
+		mul(c, &l.ffUp, b, h2, d.u.At(0))
+		c.Barrier()
+		act := [...]int32{int32(b * cf.FF / 4)}
+		c.Dispatch(d.kAct, metal.Grid{X: ceil(b*cf.FF/4, 256), Threads: 256}, 0, act[:], d.g.At(0), d.u.At(0))
+		c.Barrier()
+		mul(c, &l.ffDown, b, d.u.At(0), y)
+		c.Barrier()
+		d.conv(c, d.y, d.y2, l.ffBase, 1)
+		c.Barrier()
+		next := d.outNorm
+		if i+1 < len(d.layers) {
+			next = d.layers[i+1].attnNorm
+		}
+		c.Dispatch(d.kAdd, tg, 128, na[:], x, y2, h, next, next)
+		c.Barrier()
+	}
+	// Row 0 is the known token: only the masks are looked at.
+	h1 := h.Add(cf.Dim * 4)
+	mul(c, &e.out, b-1, h1, e.logits.At(0))
+	mul(c, &d.hidden, b-1, h1, d.gate.At(0))
+	c.Barrier()
+	va := [...]int32{int32(e.Cfg.Vocab)}
+	c.Dispatch(d.kTop, metal.Grid{X: b - 1, Threads: 128}, 64, va[:], e.logits.At(0), d.ids.At(0), d.vals.At(0))
+}
+
+// code reads a row of a codebook.
+func (d *const Draft) code(at int, id int32, out *[1024]float32) {
+	p := unsafe.FromAddr[uint16](d.src.w.Addr() + uintptr(at)).Add(int(id) * d.rank)
+	for i := range min(d.rank, len(out)) {
+		out[i] = math.Float32frombits(uint32(unsafe(p.At(i))) << 16)
+	}
+}
+
+// choose walks the candidates after guess has run: out gets the tokens and p
+// the selector's confidence in each. It gives how many there are.
+func (d *const Draft) choose(last int32, out []int32, p []float32) int {
+	ids := unsafe.FromAddr[int32](d.ids.Addr())
+	vals := unsafe.FromAddr[float32](d.vals.Addr())
+	gate := unsafe.FromAddr[float32](d.gate.Addr())
+	var a, b [1024]float32
+	n := min(len(out), d.block-1)
+	for i := range n {
+		d.code(d.prev, last, &a)
+		for r := range d.rank {
+			a[r] *= unsafe(gate.At(i*d.rank + r))
+		}
+		var s [topK]float32
+		best := 0
+		for k := range topK {
+			d.code(d.succ, unsafe(ids.At(i*topK+k)), &b)
+			u := unsafe(vals.At(i*topK+k)) * d.cfg.LogitScale
+			if cap := d.cfg.SoftCap; cap > 0 {
+				u = cap * float32(math.Tanh(float64(u/cap)))
+			}
+			for r := range d.rank {
+				u += a[r] * b[r]
+			}
+			s[k] = u
+			if u > s[best] {
+				best = k
+			}
+		}
+		sum := 0.0
+		for k := range topK {
+			sum += math.Exp(float64(s[k] - s[best]))
+		}
+		last = unsafe(ids.At(i*topK + best))
+		out[i] = last
+		p[i] = float32(1 / sum)
+	}
+	return n
+}
