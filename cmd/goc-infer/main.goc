@@ -1,0 +1,155 @@
+package main
+
+import (
+	"bufio"
+	"flag"
+	"fmt"
+	"math"
+	"os"
+	"strconv"
+	"strings"
+
+	"github.com/qizhanchan/goc-infer/engine"
+)
+
+func fail(err error) {
+	w := os.Stderr()
+	fmt.Fprintln(&w, "goc-infer:", err)
+	os.Exit(1)
+}
+
+func readTokens(path string) Vec[int32] {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		fail(err)
+	}
+	v := Vec[int32]{}
+	for _, s := range strings.Fields(string(b)) {
+		n, err := strconv.Atoi(s)
+		if err != nil {
+			fail(err)
+		}
+		v = append(v, int32(n))
+	}
+	return v
+}
+
+// bench measures like llama-bench: prompt processing of p tokens, then
+// generation of n tokens from an empty cache, r times each.
+func bench(model string, p int, n int, r int) error {
+	e, err := engine.Load(model, engine.Options{Context: p + n + 64, Batch: 512})
+	if err != nil {
+		return err
+	}
+	prompt := make(Vec[int32], p)
+	for i := range prompt {
+		prompt[i] = int32((i*7919 + 13) % 50000)
+	}
+	one := [...]int32{9707}
+	if _, err := e.Generate(prompt, 0, 1, func(t int32) bool { return true }); err != nil {
+		return err
+	}
+	pp, tg := Vec[float64]{}, Vec[float64]{}
+	gpu := 0.0
+	for range r {
+		s, err := e.Generate(prompt, 0, 1, func(t int32) bool { return true })
+		if err != nil {
+			return err
+		}
+		pp = append(pp, float64(p)/s.PromptSeconds)
+		s, err = e.Generate(one[:], 0, n+1, func(t int32) bool { return true })
+		if err != nil {
+			return err
+		}
+		tg = append(tg, float64(s.Tokens-1)/s.Seconds)
+		gpu = s.GPUSeconds / float64(s.Tokens-1)
+	}
+	show := func(what string, v []const float64) {
+		sum, sq := 0.0, 0.0
+		best := 0.0
+		for _, x := range v {
+			sum += x
+			best = max(best, x)
+		}
+		mean := sum / float64(len(v))
+		for _, x := range v {
+			sq += (x - mean) * (x - mean)
+		}
+		fmt.Printf("%s %9.2f ± %.2f t/s (best %.2f)\n", what, mean, math.Sqrt(sq/float64(max(1, len(v)-1))), best)
+	}
+	show(fmt.Sprintf("pp%d", p), pp)
+	show(fmt.Sprintf("tg%d", n), tg)
+	fmt.Printf("last run: %.3f ms GPU per token, %d dispatches, %d barriers\n", gpu*1e3, e.Dispatches, e.Barriers)
+	return nil
+}
+
+// dump writes the logits of every token as float32, like tools/refdump.
+func dump(model string, tokens string, out string, batch int) error {
+	v := readTokens(tokens)
+	e, err := engine.Load(model, engine.Options{Context: len(v) + 8, Batch: batch, AllLogits: true})
+	if err != nil {
+		return err
+	}
+	f, err := os.Create(out)
+	if err != nil {
+		return err
+	}
+	w := bufio.NewWriterSize(&f, 1<<20)
+	err = e.Logits(v, 0, func(i int, l []const float32) {
+		var b [4]byte
+		for _, x := range l {
+			u := math.Float32bits(x)
+			b[0], b[1], b[2], b[3] = byte(u), byte(u>>8), byte(u>>16), byte(u>>24)
+			w.Write(b[:])
+		}
+	})
+	if err != nil {
+		return err
+	}
+	return w.Flush()
+}
+
+func prof(model string, p int, n int) error {
+	e, err := engine.Load(model, engine.Options{Context: p + n + 64, Batch: 512})
+	if err != nil {
+		return err
+	}
+	return e.Profile(p, n)
+}
+
+func main() {
+	args := os.Args()
+	if len(args) < 3 {
+		w := os.Stderr()
+	fmt.Fprintln(&w, "usage: goc-infer bench|dump model.gguf [flags]")
+		os.Exit(2)
+	}
+	fs := flag.NewFlagSet(args[1], flag.ExitOnError)
+	p := 512
+	fs.IntVar(&p, "p", 512, "prompt tokens")
+	n := 128
+	fs.IntVar(&n, "n", 128, "tokens to generate")
+	r := 5
+	fs.IntVar(&r, "r", 5, "repetitions")
+	tokens := ""
+	fs.StringVar(&tokens, "tokens", "", "file of token ids")
+	out := "logits.bin"
+	fs.StringVar(&out, "o", "logits.bin", "output file")
+	batch := 512
+	fs.IntVar(&batch, "b", 512, "most tokens evaluated at once")
+	fs.Parse(args[3:])
+	var err error
+	switch args[1] {
+	case "bench":
+		err = bench(args[2], p, n, r)
+	case "prof":
+		err = prof(args[2], p, n)
+	case "dump":
+		err = dump(args[2], tokens, out, batch)
+	default:
+		err = fmt.Errorf("unknown command %s", args[1])
+	}
+	if err != nil {
+		fail(err)
+	}
+}

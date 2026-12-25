@@ -1,0 +1,301 @@
+// Package gguf reads GGUF model files. The file is mapped, never copied: a
+// tensor is an offset into the mapping, which the GPU uses in place.
+package gguf
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"os"
+)
+
+unsafe @extern("mmap")
+unsafe func cmmap(addr unsafe.Ptr[byte], n uint, prot int32, flags int32, fd int32, off int64) unsafe.Ptr[byte]
+
+unsafe @extern("munmap")
+unsafe func cmunmap(addr unsafe.Ptr[byte], n uint) int32
+
+unsafe @extern("getpagesize")
+func getpagesize() int32
+
+// Type is a ggml tensor type.
+type Type uint32
+
+const (
+	F32   Type = 0
+	F16   Type = 1
+	Q4_0  Type = 2
+	Q8_0  Type = 8
+	Q4_K  Type = 12
+	Q6_K  Type = 14
+	BF16  Type = 30
+	NVFP4 Type = 40
+)
+
+// Block gives how many weights a block holds and its bytes.
+func (t Type) Block() (int, int) {
+	switch t {
+	case F32:
+		return 1, 4
+	case F16, BF16:
+		return 1, 2
+	case Q4_0:
+		return 32, 18
+	case Q8_0:
+		return 32, 34
+	case Q4_K:
+		return 256, 144
+	case Q6_K:
+		return 256, 210
+	case NVFP4:
+		return 64, 36
+	}
+	return 0, 0
+}
+
+func (t Type) String() string {
+	switch t {
+	case F32:
+		return "f32"
+	case F16:
+		return "f16"
+	case Q4_0:
+		return "q4_0"
+	case Q8_0:
+		return "q8_0"
+	case Q4_K:
+		return "q4_k"
+	case Q6_K:
+		return "q6_k"
+	case BF16:
+		return "bf16"
+	case NVFP4:
+		return "nvfp4"
+	}
+	return fmt.Sprintf("type%d", uint32(t))
+}
+
+// A Tensor is a matrix of Rows rows of Cols weights, in the file.
+type Tensor struct {
+	Type  Type
+	Cols  int
+	Rows  int
+	Depth int
+	Off   int // from the start of the file
+	Bytes int
+}
+
+// RowBytes is how far apart rows are.
+func (t Tensor) RowBytes() int {
+	n, b := t.Type.Block()
+	return t.Cols / n * b
+}
+
+// A Value is a metadata value. Strings of an array are in Strs, numbers of an
+// array in Nums.
+type Value struct {
+	Str  string
+	Num  float64
+	Strs Vec[string]
+	Nums Vec[float64]
+}
+
+// A File is a mapped model.
+type File struct {
+	base    unsafe.Ptr[byte]
+	size    int
+	Meta    map[string]Value
+	Tensors map[string]Tensor
+}
+
+drop (f *File) {
+	unsafe(cmunmap(f.base, uint(f.size)))
+}
+
+type reader struct {
+	base unsafe.Ptr[byte]
+	size int
+	p    int
+	bad  bool
+}
+
+func (r *reader) take(n int) int {
+	if n < 0 || r.bad || n > r.size-r.p {
+		r.bad = true
+		return -1
+	}
+	p := r.p
+	r.p += n
+	return p
+}
+
+func (r *reader) uint(n int) uint64 {
+	p := r.take(n)
+	if p < 0 {
+		return 0
+	}
+	v := uint64(0)
+	for i := n - 1; i >= 0; i-- {
+		v = v<<8 | uint64(unsafe(r.base.At(p + i)))
+	}
+	return v
+}
+
+func (r *reader) str() string {
+	n := int(r.uint(8))
+	p := r.take(n)
+	if p < 0 {
+		return ""
+	}
+	b := make(Vec[byte], n)
+	for i := range n {
+		b[i] = unsafe(r.base.At(p + i))
+	}
+	return string(b)
+}
+
+func (r *reader) num(t uint32) float64 {
+	switch t {
+	case 0, 7:
+		return float64(r.uint(1))
+	case 1:
+		return float64(int8(r.uint(1)))
+	case 2:
+		return float64(r.uint(2))
+	case 3:
+		return float64(int16(r.uint(2)))
+	case 4:
+		return float64(r.uint(4))
+	case 5:
+		return float64(int32(r.uint(4)))
+	case 6:
+		return float64(math.Float32frombits(uint32(r.uint(4))))
+	case 10:
+		return float64(r.uint(8))
+	case 11:
+		return float64(int64(r.uint(8)))
+	case 12:
+		return math.Float64frombits(r.uint(8))
+	}
+	r.bad = true
+	return 0
+}
+
+// Open maps a model file and reads its directory.
+func Open(path string) (File, error) {
+	h, err := os.Open(path)
+	if err != nil {
+		return _, err
+	}
+	st, err := h.Stat()
+	if err != nil {
+		return _, err
+	}
+	size := int(st.Size())
+	if size < 24 {
+		return _, errors.New("gguf: file too short")
+	}
+	// PROT_READ, MAP_SHARED: the pages stay the system's cache of the file.
+	base := unsafe(cmmap(unsafe.FromAddr[byte](0), uint(size), 1, 1, int32(h.Fd()), 0))
+	if base.Addr() == ^uintptr(0) {
+		return _, fmt.Errorf("gguf: cannot map %s", path)
+	}
+	f := File{base: base, size: size}
+	r := reader{base: base, size: size}
+	if r.uint(4) != 0x46554747 {
+		return _, fmt.Errorf("gguf: %s is not a GGUF file", path)
+	}
+	if v := r.uint(4); v < 2 || v > 3 {
+		return _, fmt.Errorf("gguf: version %d is not supported", v)
+	}
+	nt := int(r.uint(8))
+	nk := int(r.uint(8))
+	for i := 0; i < nk && !r.bad; i++ {
+		k := r.str()
+		t := uint32(r.uint(4))
+		v := Value{}
+		if t == 8 {
+			v.Str = r.str()
+		} else if t == 9 {
+			et := uint32(r.uint(4))
+			n := int(r.uint(8))
+			for j := 0; j < n && !r.bad; j++ {
+				if et == 8 {
+					v.Strs = append(v.Strs, r.str())
+				} else {
+					v.Nums = append(v.Nums, r.num(et))
+				}
+			}
+		} else {
+			v.Num = r.num(t)
+		}
+		f.Meta[k] = move v
+	}
+	names := Vec[string]{}
+	for i := 0; i < nt && !r.bad; i++ {
+		name := r.str()
+		nd := int(r.uint(4))
+		if nd > 4 {
+			return _, fmt.Errorf("gguf: tensor %s has %d dimensions", name, nd)
+		}
+		ne := [4]int{1, 1, 1, 1}
+		for d := range nd {
+			ne[d] = int(r.uint(8))
+		}
+		t := Tensor{Type: Type(r.uint(4)), Cols: ne[0], Rows: ne[1], Depth: ne[2] * ne[3]}
+		t.Off = int(r.uint(8))
+		n, b := t.Type.Block()
+		if n > 0 {
+			t.Bytes = t.Cols / n * b * t.Rows * t.Depth
+		}
+		f.Tensors[name] = t
+		names = append(names, name)
+	}
+	if r.bad {
+		return _, fmt.Errorf("gguf: %s is truncated or damaged", path)
+	}
+	align := 32
+	if a := &f.Meta["general.alignment"]; a != nil {
+		align = max(1, int(a.Num))
+	}
+	data := (r.p + align - 1) / align * align
+	for _, k := range names {
+		t := f.Tensors[k]
+		t.Off += data
+		if t.Off < data || t.Bytes < 0 || t.Off > size-t.Bytes {
+			return _, fmt.Errorf("gguf: tensor %s lies outside the file", k)
+		}
+		f.Tensors[k] = t
+	}
+	return f, nil
+}
+
+// Addr and Mapped are the whole mapping, rounded up to pages.
+func (f *const File) Addr() uintptr { return f.base.Addr() }
+
+func (f *const File) Mapped() int {
+	p := int(getpagesize())
+	return (f.size + p - 1) / p * p
+}
+
+// Int gives an integer of the metadata, or def.
+func (f *const File) Int(key string, def int) int {
+	if v := &f.Meta[key]; v != nil {
+		return int(v.Num)
+	}
+	return def
+}
+
+func (f *const File) Float(key string, def float64) float64 {
+	if v := &f.Meta[key]; v != nil {
+		return v.Num
+	}
+	return def
+}
+
+func (f *const File) Str(key string) string {
+	if v := &f.Meta[key]; v != nil {
+		return v.Str
+	}
+	return ""
+}

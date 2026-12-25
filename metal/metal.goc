@@ -1,0 +1,228 @@
+//goc:build darwin
+//goc:ldflags darwin -framework Foundation -framework Metal -framework CoreFoundation
+
+// Package metal is goc's view of a GPU: buffers, kernels and command buffers.
+package metal
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+)
+
+unsafe @trust
+import Cpp library "gm_darwin.h"
+
+unsafe @contract
+func Cpp.gmInit() int32
+unsafe @contract
+func Cpp.gmName(out []byte) int32
+unsafe @contract
+func Cpp.gmLibrary(src []const byte, err []byte) uint64
+unsafe @contract
+func Cpp.gmPipeline(lib uint64, name []const byte, consts []const int32, err []byte) uint64
+unsafe @contract
+func Cpp.gmResident(bufs []const uint64)
+unsafe @contract
+unsafe func Cpp.gmDispatch(cmd uint64, pipe uint64, bufs []const uint64, offs unsafe.Ptr[uint64], args unsafe.Ptr[byte], argLen uint64, tgmem int32, gx int32, gy int32, gz int32, tx int32)
+unsafe @contract
+func Cpp.gmWait(cmd uint64, err []byte) float64
+
+func text(b []const byte) string {
+	n := 0
+	for n < len(b) && b[n] != 0 {
+		n++
+	}
+	return string(b[:n])
+}
+
+// Open finds the GPU and gives its name.
+func Open() (string, error) {
+	if Cpp.gmInit() == 0 {
+		return "", errors.New("metal: no GPU")
+	}
+	var b [128]byte
+	Cpp.gmName(b[:])
+	return text(b[:]), nil
+}
+
+// WorkingSet is how many bytes the system advises to keep resident.
+func WorkingSet() int { return int(Cpp.gmWorkingSet()) }
+
+// MaxBuffer is the largest single buffer.
+func MaxBuffer() int { return int(Cpp.gmMaxBuffer()) }
+
+// Now is a monotonic clock in seconds.
+func Now() float64 { return Cpp.gmNow() }
+
+// A Library is compiled MSL.
+type Library struct{ h uint64 }
+
+func Compile(src string) (Library, error) {
+	err := make(Vec[byte], 16384)
+	h := Cpp.gmLibrary(Vec[byte](src), err[:])
+	if h == 0 {
+		return _, fmt.Errorf("metal: compile: %s", text(err[:]))
+	}
+	return Library{h: h}, nil
+}
+
+// A Kernel is a pipeline. The zero Kernel cannot be dispatched.
+type Kernel struct{ h uint64 }
+
+// Kernel specializes a kernel with int32 function constants 0, 1, …
+func (l *const Library) Kernel(name string, consts ...int32) (Kernel, error) {
+	var err [4096]byte
+	h := Cpp.gmPipeline(l.h, Vec[byte](name), consts, err[:])
+	if h == 0 {
+		return _, fmt.Errorf("metal: kernel %s: %s", name, text(err[:]))
+	}
+	return Kernel{h: h}, nil
+}
+
+// A Buffer is shared memory the CPU and the GPU both see. It is a plain
+// handle: buffers live as long as the process.
+type Buffer struct {
+	h   uint64
+	ptr uintptr
+	n   int
+}
+
+func NewBuffer(bytes int) (Buffer, error) {
+	h := Cpp.gmBuffer(uint64(bytes))
+	if h == 0 {
+		return _, fmt.Errorf("metal: cannot allocate %d bytes", bytes)
+	}
+	return Buffer{h: h, ptr: uintptr(Cpp.gmContents(h)), n: bytes}, nil
+}
+
+// Wrap makes a buffer of page-aligned memory without copying it. The memory
+// must stay mapped for as long as the buffer is used.
+unsafe func Wrap(addr uintptr, bytes int) (Buffer, error) {
+	h := Cpp.gmBufferNoCopy(uint64(addr), uint64(bytes))
+	if h == 0 {
+		return _, fmt.Errorf("metal: cannot wrap %d bytes", bytes)
+	}
+	return Buffer{h: h, ptr: addr, n: bytes}, nil
+}
+
+func (b Buffer) Len() int { return b.n }
+
+// At is the slice of the buffer that starts at byte off.
+func (b Buffer) At(off int) Slot { return Slot{h: b.h, off: uint64(off)} }
+
+// Addr is where the CPU sees the buffer.
+func (b Buffer) Addr() uintptr { return b.ptr }
+
+// Resident asks the system to keep the buffers wired.
+func Resident(bufs []const Buffer) {
+	hs := Vec[uint64]{}
+	for _, b := range bufs {
+		hs = append(hs, b.h)
+	}
+	Cpp.gmResident(hs)
+}
+
+// A Slot is a place in a buffer that a kernel is given.
+type Slot struct {
+	h   uint64
+	off uint64
+}
+
+func (s Slot) Add(bytes int) Slot { return Slot{h: s.h, off: s.off + uint64(bytes)} }
+
+// Or gives s, or t when s is the zero Slot.
+func (s Slot) Or(t Slot) Slot {
+	if s.h == 0 {
+		return t
+	}
+	return s
+}
+
+// A Cmd is a command buffer being recorded or executed. Dispatches in it run
+// concurrently except across Barrier.
+type Cmd struct {
+	h          uint64
+	Dispatches int
+	Barriers   int
+	Keep       bool // remember the dispatches, for Profile
+	kept       Vec[record]
+}
+
+type record struct {
+	k     Kernel
+	g     Grid
+	tgmem int
+	args  Vec[int32]
+	slots Vec[Slot]
+}
+
+// Profile runs the dispatches c remembered again, those of each kernel by
+// themselves and one after another, and calls f with what they took.
+func (c *const Cmd) Profile(reps int, f func(k Kernel, count int, seconds float64)) error {
+	done := map[uint64]bool{}
+	for _, r := range c.kept {
+		if done[r.k.h] {
+			continue
+		}
+		done[r.k.h] = true
+		n := 0
+		p := Begin()
+		for range reps {
+			for _, q := range c.kept {
+				if q.k.h == r.k.h {
+					p.Dispatch(q.k, q.g, q.tgmem, q.args, q.slots...)
+					p.Barrier()
+					n++
+				}
+			}
+		}
+		p.Commit()
+		t, err := p.Wait()
+		if err != nil {
+			return err
+		}
+		f(r.k, n/reps, t/float64(reps))
+	}
+	return nil
+}
+
+// Is says whether two kernels are the same pipeline.
+func (k Kernel) Is(o Kernel) bool { return k.h == o.h }
+
+func Begin() Cmd { return Cmd{h: Cpp.gmBegin()} }
+
+// A Grid says how many threadgroups run and how many threads each has.
+type Grid struct{ X, Y, Z, Threads int }
+
+func (c *Cmd) Dispatch(k Kernel, g Grid, tgmem int, args []const int32, slots ...Slot) {
+	if c.Keep {
+		c.kept = append(c.kept, record{k: k, g: g, tgmem: tgmem, args: slices.Clone(args), slots: slices.Clone(slots)})
+	}
+	var hs, offs [16]uint64
+	for i, s := range slots {
+		hs[i] = s.h
+		offs[i] = s.off
+	}
+	unsafe(Cpp.gmDispatch(c.h, k.h, hs[:len(slots)], unsafe.Of(&offs[0]), unsafe.Cast[byte](unsafe.Of(&args[0])), uint64(len(args)*4), int32(tgmem),
+		int32(g.X), int32(max(1, g.Y)), int32(max(1, g.Z)), int32(g.Threads)))
+	c.Dispatches++
+}
+
+func (c *Cmd) Barrier() {
+	Cpp.gmBarrier(c.h)
+	c.Barriers++
+}
+
+func (c *Cmd) Commit() { Cpp.gmCommit(c.h) }
+
+// Wait blocks until the commands ran and gives the GPU time in seconds.
+func (c *Cmd) Wait() (float64, error) {
+	var err [1024]byte
+	t := Cpp.gmWait(c.h, err[:])
+	c.h = 0
+	if t < 0 {
+		return 0, fmt.Errorf("metal: %s", text(err[:]))
+	}
+	return t, nil
+}
