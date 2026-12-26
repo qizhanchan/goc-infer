@@ -1,0 +1,257 @@
+package engine
+
+import (
+	"math"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/qizhanchan/goc-infer/gguf"
+	"github.com/qizhanchan/goc-infer/metal"
+)
+
+// A plain is a small Qwen 3 with random Q8_0 weights, also kept as numbers for
+// the slow and obvious evaluation the engine is compared with.
+type plain struct {
+	w map[string]Vec[float64]
+}
+
+const (
+	pDim    = 256
+	pFF     = 512
+	pHeads  = 2
+	pKV     = 1
+	pHead   = 128
+	pLayers = 2
+	pVocab  = 512
+	pBase   = 10000.0
+	pEps    = 1e-6
+)
+
+// write makes the model and its file.
+func (m *plain) write(t *testing.T, path string) {
+	var w gguf.Writer
+	w.Str("general.architecture", "qwen3")
+	w.U32("qwen3.block_count", pLayers)
+	w.U32("qwen3.embedding_length", pDim)
+	w.U32("qwen3.feed_forward_length", pFF)
+	w.U32("qwen3.attention.head_count", pHeads)
+	w.U32("qwen3.attention.head_count_kv", pKV)
+	w.U32("qwen3.attention.key_length", pHead)
+	w.F32("qwen3.attention.layer_norm_rms_epsilon", pEps)
+	w.F32("qwen3.rope.freq_base", pBase)
+	names := Vec[string]{}
+	data := Vec[Vec[byte]]{}
+	seed := uint64(1)
+	next := func() int { // below 65536
+		seed = seed*6364136223846793005 + 1442695040888963407
+		return int(seed >> 48)
+	}
+	// add makes a Q8_0 matrix, or with no rows a vector of F32.
+	add := func(name string, cols int, rows int) {
+		b, v := Vec[byte]{}, Vec[float64]{}
+		if rows == 0 {
+			w.Tensor(name, gguf.F32, cols)
+			for range cols {
+				x := 0.5 + float32(next()%1024)/1024
+				u := math.Float32bits(x)
+				b = append(b, byte(u), byte(u>>8), byte(u>>16), byte(u>>24))
+				v = append(v, float64(x))
+			}
+		} else {
+			w.Tensor(name, gguf.Q8_0, cols, rows)
+			for range rows * cols / 32 {
+				b = append(b, byte(0), byte(0x18)) // the half 2^-9
+				for range 32 {
+					q := next()%255 - 127
+					b = append(b, byte(q))
+					v = append(v, float64(q)/512)
+				}
+			}
+		}
+		names = append(names, name)
+		data = append(data, move b)
+		m.w[name] = move v
+	}
+	add("token_embd.weight", pDim, pVocab)
+	add("output_norm.weight", pDim, 0)
+	for i := range pLayers {
+		p := blk(i)
+		add(p+"attn_norm.weight", pDim, 0)
+		add(p+"attn_q.weight", pDim, pHeads*pHead)
+		add(p+"attn_k.weight", pDim, pKV*pHead)
+		add(p+"attn_v.weight", pDim, pKV*pHead)
+		add(p+"attn_output.weight", pHeads*pHead, pDim)
+		add(p+"attn_q_norm.weight", pHead, 0)
+		add(p+"attn_k_norm.weight", pHead, 0)
+		add(p+"ffn_norm.weight", pDim, 0)
+		add(p+"ffn_gate.weight", pDim, pFF)
+		add(p+"ffn_up.weight", pDim, pFF)
+		add(p+"ffn_down.weight", pFF, pDim)
+	}
+	if err := w.Create(path); err != nil {
+		t.Fatal(err)
+	}
+	for i := range names {
+		if err := w.Data(names[i], data[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func blk(i int) string { return "blk." + string(rune('0'+i)) + "." }
+
+func (m *const plain) mul(name string, x []const float64) Vec[float64] {
+	w := &m.w[name]
+	if w == nil {
+		return Vec[float64]{}
+	}
+	out := make(Vec[float64], len(w)/len(x))
+	for r := range out {
+		s := 0.0
+		for c, v := range x {
+			s += w[r*len(x)+c] * v
+		}
+		out[r] = s
+	}
+	return out
+}
+
+func (m *const plain) norm(name string, x []float64) {
+	w := &m.w[name]
+	if w == nil {
+		return
+	}
+	s := 0.0
+	for _, v := range x {
+		s += v * v
+	}
+	s = 1 / math.Sqrt(s/float64(len(x))+pEps)
+	for i := range x {
+		x[i] *= s * w[i]
+	}
+}
+
+func turn(x []float64, pos int) {
+	for i := range pHead / 2 {
+		a := float64(pos) * math.Pow(pBase, -2*float64(i)/pHead)
+		c, s := math.Cos(a), math.Sin(a)
+		p, q := x[i], x[i+pHead/2]
+		x[i], x[i+pHead/2] = p*c-q*s, p*s+q*c
+	}
+}
+
+// logits evaluates the tokens one after another.
+func (m *const plain) logits(tokens []const int32) Vec[Vec[float64]] {
+	ks, vs := make(Vec[Vec[float64]], pLayers), make(Vec[Vec[float64]], pLayers)
+	out := Vec[Vec[float64]]{}
+	for pos, t := range tokens {
+		x := make(Vec[float64], pDim)
+		if e := &m.w["token_embd.weight"]; e != nil {
+			copy(x, e[int(t)*pDim:(int(t)+1)*pDim])
+		}
+		for l := range pLayers {
+			p := blk(l)
+			h := slices.Clone(x)
+			m.norm(p+"attn_norm.weight", h[:])
+			q, k, v := m.mul(p+"attn_q.weight", h), m.mul(p+"attn_k.weight", h), m.mul(p+"attn_v.weight", h)
+			m.norm(p+"attn_k_norm.weight", k[:])
+			turn(k[:], pos)
+			ks[l] = append(ks[l], k...)
+			vs[l] = append(vs[l], v...)
+			a := make(Vec[float64], pHeads*pHead)
+			for i := range pHeads {
+				qh := q[i*pHead : (i+1)*pHead]
+				m.norm(p+"attn_q_norm.weight", qh)
+				turn(qh, pos)
+				s, top, sum := make(Vec[float64], pos+1), math.Inf(-1), 0.0
+				for j := range s {
+					for d := range pHead {
+						s[j] += qh[d] * ks[l][j*pHead+d]
+					}
+					s[j] /= math.Sqrt(pHead)
+					top = max(top, s[j])
+				}
+				for j := range s {
+					s[j] = math.Exp(s[j] - top)
+					sum += s[j]
+				}
+				for j := range s {
+					for d := range pHead {
+						a[i*pHead+d] += s[j] / sum * vs[l][j*pHead+d]
+					}
+				}
+			}
+			for i, d := range m.mul(p+"attn_output.weight", a) {
+				x[i] += d
+			}
+			h = slices.Clone(x)
+			m.norm(p+"ffn_norm.weight", h[:])
+			g, u := m.mul(p+"ffn_gate.weight", h), m.mul(p+"ffn_up.weight", h)
+			for i := range g {
+				g[i] *= u[i] / (1 + math.Exp(-g[i]))
+			}
+			for i, d := range m.mul(p+"ffn_down.weight", g) {
+				x[i] += d
+			}
+		}
+		m.norm("output_norm.weight", x[:])
+		out = append(out, m.mul("token_embd.weight", x))
+	}
+	return out
+}
+
+// TestAgainstPlain evaluates a small model in batches of several sizes, which
+// use different kernels, and compares the logits with the plain evaluation.
+func TestAgainstPlain(t *testing.T) {
+	gpu, err := metal.Open()
+	if err != nil {
+		t.Skip(err.Error())
+	}
+	if strings.Contains(gpu, "Paravirtual") {
+		t.Skip("the GPU of a virtual machine cannot run the kernels")
+	}
+	path := t.TempDir() + "/plain.gguf"
+	m := plain{}
+	m.write(t, path)
+	tokens := Vec[int32]{}
+	for i := range 70 {
+		tokens = append(tokens, int32((i*197+11)%pVocab))
+	}
+	want := m.logits(tokens)
+	for _, batch := range [...]int{1, 3, 64} {
+		e, err := Load(path, Options{Context: 128, Batch: batch, AllLogits: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		far, size, rows := 0.0, 0.0, 0
+		if err := e.Logits(tokens, 0, func(i int, l []const float32) {
+			rows++
+			for j, x := range l {
+				d := float64(x) - want[i][j]
+				far += d * d
+				size += want[i][j] * want[i][j]
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		off := math.Sqrt(far / size)
+		t.Logf("batch %d: relative error %.1e", batch, off)
+		if rows != len(tokens) || !(off < 5e-3) {
+			t.Errorf("batch %d: %d rows, relative error %.1e", batch, rows, off)
+		}
+	}
+}
+
+// TestKernelsCompile needs no GPU that can run them.
+func TestKernelsCompile(t *testing.T) {
+	if _, err := metal.Open(); err != nil {
+		t.Skip(err.Error())
+	}
+	if _, err := metal.Compile(kernelSource + qwen4Source); err != nil {
+		t.Error(err)
+	}
+}
