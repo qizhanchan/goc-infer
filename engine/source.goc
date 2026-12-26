@@ -155,4 +155,3 @@ func freqs(base float64, d int) (metal.Buffer, error) {
 	}
 	return b, nil
 }
-

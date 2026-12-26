@@ -43,6 +43,7 @@ func TestRequestRefuses(t *testing.T) {
 		`{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"file:///etc/passwd"}}]}]}`,
 		`{"messages":[{"role":"user","content":[{"type":"image_url"}]}]}`,
 		`{"messages":[{"role":"assistant","content":"","tool_calls":[{"id":"1"}]}]}`,
+		`{` + m + `,"tool_choice":"required"}`,
 		`{` + m + `,"temperature":-0.1}`,
 		`{` + m + `,"top_p":1.5}`,
 		`{` + m + `,"n":2}`,
@@ -54,5 +55,17 @@ func TestRequestRefuses(t *testing.T) {
 		if _, err := read(s); err == nil {
 			t.Errorf("accepted %s", s)
 		}
+	}
+}
+
+func TestRequestTools(t *testing.T) {
+	r, err := read(`{"messages":[{"role":"user","content":"x"},{"role":"assistant","content":null,"tool_calls":[{"id":"1","type":"function","function":{"name":"a","arguments":"{}"}},{"id":"2","type":"function","function":{"name":"b","arguments":"{\"k\":\"v\"}"}}]},
+		{"role":"tool","tool_call_id":"2","content":"R2"},{"role":"tool","tool_call_id":"1","content":"R1"}],"parallel_tool_calls":false,
+		"tools":[{"type":"function","function":{"name":"a","description":"A","parameters":{"type":"object"}}},{"type":"function","function":{"name":"b"}}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := shape(&r); s != `[user x][assistant a{} b{"k":"v"}][tool R1][tool R2]` || len(r.Tools) != 2 || !r.OneCall {
+		t.Error(s)
 	}
 }

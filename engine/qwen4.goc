@@ -1202,7 +1202,14 @@ func (e *Engine) remember(n int) error {
 		i = len(q.saved) - 1
 	}
 	if i < 0 {
-		i = q.next % copies
+		// The shortest stays: it is what most texts have in common.
+		short := 0
+		for j := range q.saved {
+			if q.saved[j].at < q.saved[short].at {
+				short = j
+			}
+		}
+		i = (short + 1 + q.next%(copies-1)) % copies
 		q.next++
 	}
 	unsafe(cmemcpy(unsafe.FromAddr[byte](q.saved[i].buf.Addr()), unsafe.FromAddr[byte](q.state.Addr()), uint(q.state.Len())))
@@ -1295,7 +1302,6 @@ func (e *const Engine) absorb4(c *metal.Cmd, pos int, n int) {
 	e.foresee(c, pos, n, e.q4.g.h.At(0), false)
 	e.front(c, n)
 }
-
 
 // guessOnce records one guess, for StepBench.
 func (e *const Engine) guessOnce(c *metal.Cmd, pos int) {

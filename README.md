@@ -50,12 +50,49 @@ Qwen4 自带 MTP 模块，默认用它投机解码，不需要 `-draft`；`-no-m
 
 ### 服务
 
-- 接口：`/v1/chat/completions`、`/v1/completions`（都支持流式）、`/v1/models`、`/health`。思考过程放在 `reasoning_content`，用 `reasoning_effort` 调强度。
+- 接口：`/v1/chat/completions`、`/v1/completions`、`/v1/responses`（都支持流式）、`/v1/models`、`/health`。思考过程放在 `reasoning_content`，用 `reasoning_effort` 调强度。
 - 图片只收 `data:` 地址里的 PNG、JPEG、GIF。不替客户端去下载网址，免得被用来访问内网。
 - 请求一个接一个处理，最多排队 32 个；对话之间共享的开头不重算。
-- 不支持工具调用、`logprobs`、`response_format`、`n > 1`；请求里带了会报错，不会悄悄忽略。
+- 工具调用只支持 Qwen4，`chat/completions` 和 `responses` 都可以用，一次可以调用多个。`tool_choice` 只支持 `auto` 和 `none`。
+- `/v1/responses` 不保存对话，客户端每次要发完整内容，不支持 `previous_response_id`。`web_search` 这类要由服务端执行的工具这里没有，模型不会知道它的存在。
+- 不支持 `logprobs`、`response_format`、`n > 1`；请求里带了会报错，不会悄悄忽略。
 - 客户端断开后，流式回复会马上停；非流式的会算完。
 - 默认只有本机能访问，也拒绝其他网站的网页发来的请求。要监听别的地址，必须用环境变量 `GOC_INFER_API_KEY` 设一个密钥。
+
+### 给 Codex 用
+
+Codex 的开场提示约 8400 个 token，上下文要设大一些：
+
+```bash
+./bin/goc-infer serve qwen4.gguf -vision qwen4-vision.gguf -ctx 65536
+```
+
+在 `~/.codex/config.toml` 里加：
+
+```toml
+[model_providers.goc-infer]
+name = "goc-infer"
+base_url = "http://127.0.0.1:8080/v1"
+wire_api = "responses"
+stream_idle_timeout_ms = 600000
+```
+
+再新建 `~/.codex/local.config.toml`，这样平时的 Codex 设置不受影响：
+
+```toml
+model = "qwen4"
+model_provider = "goc-infer"
+model_context_window = 65536
+web_search = "disabled"
+```
+
+```bash
+codex -p local
+```
+
+第一次请求要处理整段开场提示，约 14 秒；之后每一步只处理新增的内容，新开的会话也能复用开头，约 1.6 秒。Codex 会提示不认识这个模型（`Model metadata not found`），不影响使用。
+
+试过的任务（Codex 0.177.4，各一次，都成功）：修一个有两处错误的 Python 模块，30 秒；从零写一个 `wc` 和 13 个测试，2 分 40 秒；给一个 Go 小项目加两个命令、存盘和测试，不到 2 分钟。
 
 ## 和 llama.cpp 的对比
 
@@ -137,6 +174,7 @@ Qwen4 的编码器（320 × 224，70 个 token，参考是 `tools/visionref_qwen
 - **投机解码**：每一步实测各种行数的耗时，按草稿的置信度（先校准成概率）选单位时间期望产出最多的长度；不划算就暂停起草。
 - **Qwen4**：n-gram 表（14 GB）留在磁盘映射里，由 CPU 查，趁 GPU 忙的时候查完；线性注意力的状态没法倒退，所以猜的 token 先试算，确认了才写进状态。
 - **多轮对话**：缓存按 token 和图片内容比较，只重算不同的部分。复用缓存前后，logits 的 KL 在 3e-5 以内，和换一个批次大小的浮点误差一样；两个词几乎一样可能时，回复会因此不同。
+- **工具调用**：按 Qwen4 官方模板写，和 llama.cpp 渲染的结果逐字相同。思考过程随 Responses 的 `reasoning` 项发给客户端再传回，模型在多步任务里能看到自己之前的想法。系统提示之后存一份状态，换了对话也能从那里接着算。
 - **MoE**：GPU 自己选专家、把同一专家的 token 排到一起再乘。`-mem` 放不下时，专家按最近使用留在内存里，每层只读缺的那几个。
 - **SSD**（非 MoE）：能放下的层常驻内存，其余均匀分布，在三个缓冲里轮换。读线程绕过系统缓存循环预读，GPU 用完一层就还一层。读盘占了大部分时间，所以多验证几个草稿 token 几乎免费。
 
@@ -149,6 +187,7 @@ Qwen4 的编码器（320 × 224，70 个 token，参考是 `tools/visionref_qwen
 - `tools/same.sh model.gguf tokens MB`：流式模式和内存模式的 logits 必须逐字节相同。
 - `goc-infer cachetest model.gguf -tokens 文件`：比较复用缓存前后的 logits。
 - `tools/servetest.py 地址`：检查运行中的服务。
+- `tools/codextest.sh 地址`：让 Codex 用运行中的服务修一个小错误，并检查结果。
 - `tools/visionref.py`、`tools/visionref_qwen.py`、`tools/refembd.cpp`、`tools/embcmp.py`：图片编码的参考和比较。
 - `tools/mkmoe.py`、`tools/mkqwen4.py`：造 MoE 和 Qwen4 的小测试模型。
 - `tools/toq8.py`：生成超出内存的 Q8_0 测试模型（要设 `LLAMA_CPP` 为 llama.cpp 源码目录）。

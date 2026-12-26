@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -87,9 +88,11 @@ type Part struct {
 
 // A Message is one turn. Thought is the reasoning before an assistant's reply.
 type Message struct {
-	Role    string // system, user or assistant
+	Role    string // system, user, assistant, or tool: what a call gave
 	Thought string
 	Parts   Vec[Part]
+	Calls   Vec[token.Call] // what the assistant asked for
+	CallID  string          // the call a tool's message answers
 }
 
 // Say makes a message of text.
@@ -99,6 +102,8 @@ func Say(role string, text string) Message { return Message{Role: role, Parts: {
 type Request struct {
 	Messages Vec[Message]
 	Text     string // continued as it is when there are no messages
+	Tools    Vec[token.Tool]
+	OneCall  bool // end the reply after a call
 	Style    token.Style
 	Sampling engine.Sampling
 	Most     int         // tokens; 0 for as many as fit
@@ -110,6 +115,7 @@ type End string
 
 const (
 	Stopped   End = "stop"
+	Called    End = "tool_calls" // waits for what its calls give
 	TooLong   End = "length"
 	Abandoned End = "abandoned"
 )
@@ -117,7 +123,14 @@ const (
 // A Result says how a reply went.
 type Result struct {
 	engine.Stats
-	End End
+	End      End
+	Thoughts int // tokens of thoughts
+}
+
+// A Piece is what a reply says next.
+type Piece struct {
+	Thought, Text string
+	Call          ?token.Call // a complete one
 }
 
 // A stopper holds back text that may be the start of a stop string.
@@ -170,7 +183,7 @@ func (m *Model) prompt(r *const Request) (engine.Prompt, error) {
 	pics := Vec[engine.Image]{}
 	for i := range r.Messages {
 		x := &r.Messages[i]
-		y := token.Message{Role: x.Role, Thought: x.Thought}
+		y := token.Message{Role: x.Role, Thought: x.Thought, Calls: slices.Clone(x.Calls)}
 		for k := range x.Parts {
 			p := &x.Parts[k]
 			if len(p.Picture) > 0 {
@@ -186,19 +199,20 @@ func (m *Model) prompt(r *const Request) (engine.Prompt, error) {
 		}
 		ms = append(ms, move y)
 	}
-	c, err := m.T.Chat(m.E.Cfg.Arch, ms, r.Style)
+	c, err := m.T.Chat(m.E.Cfg.Arch, ms, r.Tools, r.Style)
 	if err != nil {
 		return _, err
 	}
 	for i, at := range c.Images {
 		pics[i].At = at
 	}
-	return engine.Prompt{Tokens: move c.Tokens, Images: move pics}, nil
+	return engine.Prompt{Tokens: move c.Tokens, Images: move pics, Common: c.Common}, nil
 }
 
-// Reply answers a request. It calls f with each new piece of the model's
-// thoughts and of its answer; f returning false abandons the reply.
-func (m *Model) Reply(r *const Request, f func(thought string, text string) bool) (Result, error) {
+// Reply answers a request. It calls f with each new piece of it, and now and
+// then with an empty one while a long call is on its way; f returning false
+// abandons the reply.
+func (m *Model) Reply(r *const Request, f func(p Piece) bool) (Result, error) {
 	p, err := m.prompt(r)
 	if err != nil {
 		return _, err
@@ -219,7 +233,8 @@ func (m *Model) Reply(r *const Request, f func(thought string, text string) bool
 		arch = ""
 	}
 	e, t := &m.E, &m.T
-	l := t.Listen(arch)
+	l := t.Listen(arch, r.Tools)
+	quiet, calls := 0, 0
 	if arch == "qwen4exp" {
 		l.Hear(p.Tokens[len(p.Tokens)-1]) // says whether the reply starts with thoughts
 	}
@@ -231,9 +246,29 @@ func (m *Model) Reply(r *const Request, f func(thought string, text string) bool
 		}
 		a, b := l.Hear(id)
 		b = st.pass(b)
-		if (a != "" || b != "") && !f(a, b) {
+		if l.Calling() {
+			quiet++
+		} else {
+			quiet = 0
+		}
+		if (a != "" || b != "" || quiet%64 == 63) && !f(Piece{Thought: a, Text: b}) {
 			end = Abandoned
 			return false
+		}
+		if len(l.Calls) > 0 {
+			if st.held != "" {
+				f(Piece{Text: st.held})
+				st.held = ""
+			}
+			calls++
+			if !f(Piece{Call: l.Calls.Pop()}) {
+				end = Abandoned
+				return false
+			}
+			if r.OneCall {
+				end = Stopped
+				return false
+			}
 		}
 		if st.hit {
 			end = Stopped
@@ -245,7 +280,10 @@ func (m *Model) Reply(r *const Request, f func(thought string, text string) bool
 		return _, err
 	}
 	if st.held != "" && !st.hit && end != Abandoned {
-		f("", st.held)
+		f(Piece{Text: st.held})
 	}
-	return Result{Stats: s, End: end}, nil
+	if end == Stopped && calls > 0 {
+		end = Called
+	}
+	return Result{Stats: s, End: end, Thoughts: l.Thought}, nil
 }

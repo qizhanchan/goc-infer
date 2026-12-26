@@ -1,0 +1,692 @@
+package serve
+
+import (
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"mem"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/qizhanchan/goc-infer/chat"
+	"github.com/qizhanchan/goc-infer/engine"
+	"github.com/qizhanchan/goc-infer/token"
+)
+
+// The Responses API of OpenAI, as agents such as Codex use it: nothing is
+// stored, the client sends the whole conversation each time.
+
+type inPart struct {
+	Type  string  `json:"type"`
+	Text  string  `json:"text"`
+	Image ?string `json:"image_url"`
+}
+
+// An inItem is something that happened in the conversation.
+type inItem struct {
+	Type      string          `json:"type"`
+	Role      string          `json:"role"`
+	Content   json.RawMessage `json:"content"`
+	CallID    string          `json:"call_id"`
+	Name      string          `json:"name"`
+	Namespace ?string         `json:"namespace"`
+	Arguments string          `json:"arguments"`
+	Input     string          `json:"input"`
+	Output    json.RawMessage `json:"output"`
+	Sealed    ?string         `json:"encrypted_content"`
+}
+
+type inFormat struct {
+	Type       string `json:"type"`
+	Syntax     string `json:"syntax"`
+	Definition string `json:"definition"`
+}
+
+type inTool struct {
+	Type        string          `json:"type"`
+	Name        string          `json:"name"`
+	Description ?string         `json:"description"`
+	Parameters  json.RawMessage `json:"parameters"`
+	Format      ?inFormat       `json:"format"`
+	Tools       Vec[inTool]     `json:"tools"`
+}
+
+type inReasoning struct {
+	Effort ?string `json:"effort"`
+}
+
+type inText struct {
+	Format ?inFormat `json:"format"`
+}
+
+type inRequest struct {
+	Instructions ?string         `json:"instructions"`
+	Input        json.RawMessage `json:"input"`
+	Tools        Vec[inTool]     `json:"tools"`
+	Choice       json.RawMessage `json:"tool_choice"`
+	Parallel     ?bool           `json:"parallel_tool_calls"`
+	Reasoning    ?inReasoning    `json:"reasoning"`
+	Text         ?inText         `json:"text"`
+	Stream       bool            `json:"stream"`
+	Most         ?int            `json:"max_output_tokens"`
+	Temp         ?float64        `json:"temperature"`
+	TopP         ?float64        `json:"top_p"`
+	Include      Vec[string]     `json:"include"`
+	Previous     ?string         `json:"previous_response_id"`
+	Conversation json.RawMessage `json:"conversation"`
+	Background   ?bool           `json:"background"`
+}
+
+// A tag says what a tool is to the client. The model knows only functions.
+type tag struct {
+	flat   string // the name the model sees
+	space  string
+	name   string
+	custom bool // takes text, not JSON
+}
+
+const customSchema = `{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}`
+
+func flat(space string, name string) string {
+	if space == "" {
+		return name
+	}
+	return space + "." + name
+}
+
+func inTools(ts []const inTool, space string, to *Vec[token.Tool], tags *Vec[tag]) error {
+	for i := range ts {
+		t := &ts[i]
+		about := t.Description ?? ""
+		g := tag{flat: flat(space, t.Name), space: space, name: t.Name}
+		schema := json.RawMessage(slices.Clone(t.Parameters[:]))
+		switch t.Type {
+		case "function":
+		case "custom":
+			g.custom = true
+			schema = json.RawMessage(Vec[byte](customSchema))
+			if t.Format != nil && t.Format.Definition != "" {
+				f := t.Format
+				about += "\n\nThe input must follow this grammar (" + f.Syntax + "):\n" + f.Definition
+			}
+		case "namespace":
+			if space != "" {
+				return errors.New("a namespace inside another is not supported")
+			}
+			if err := inTools(t.Tools, t.Name, to, tags); err != nil {
+				return err
+			}
+			continue
+		case "web_search", "web_search_preview":
+			// Codex offers it always. There is nobody here to do it, so the
+			// model is not told about it.
+			continue
+		default:
+			return fmt.Errorf("tools of type %q are not supported", t.Type)
+		}
+		x, err := function(g.flat, about, move schema)
+		if err != nil {
+			return err
+		}
+		*to = append(*to, x)
+		*tags = append(*tags, g)
+	}
+	return nil
+}
+
+// inParts reads the content of a message or what a tool gave.
+func inParts(m []const byte, to *Vec[chat.Part]) error {
+	s := ""
+	if t := strings.TrimSpace(string(m)); t == "" || t == "null" {
+		return nil
+	}
+	if json.Unmarshal(m, &s) == nil {
+		*to = append(*to, chat.Part{Text: s})
+		return nil
+	}
+	ps := Vec[inPart]{}
+	if json.Unmarshal(m, &ps) != nil {
+		return errors.New("content must be a string or a list of parts")
+	}
+	for i := range ps {
+		p := &ps[i]
+		switch p.Type {
+		case "input_text", "output_text", "text", "reasoning_text":
+			*to = append(*to, chat.Part{Text: p.Text})
+		case "input_image":
+			b, err := picture(p.Image ?? "")
+			if err != nil {
+				return err
+			}
+			*to = append(*to, chat.Part{Picture: move b})
+		default:
+			return fmt.Errorf("content of type %q is not supported", p.Type)
+		}
+	}
+	return nil
+}
+
+// Thoughts go to the client and come back with the next request. Where only
+// encrypted ones are allowed they are in this wrapping. It hides nothing: they
+// are the client's own.
+const seal = "goc-infer:"
+
+func sealed(s string) string { return seal + base64.StdEncoding.EncodeToString([]const byte(s)) }
+
+func unsealed(s string) string {
+	if !strings.HasPrefix(s, seal) {
+		return "" // of another server
+	}
+	b, err := base64.StdEncoding.DecodeString(s[len(seal):])
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// mine gives the place of the model's turn that goes on, or of a new one. The
+// one before goes on if all it has is earlier in the order of thoughts (1),
+// text (2) and calls (3).
+func mine(to *Vec[chat.Message], next int) int {
+	n := len(*to)
+	if n > 0 && (*to)[n-1].Role == "assistant" {
+		m := &(*to)[n-1]
+		has := 0
+		if len(m.Parts) > 0 || len(m.Calls) > 0 {
+			has = 2 // calls may follow both
+		} else if m.Thought != "" {
+			has = 1
+		}
+		if has < next {
+			return n - 1
+		}
+	}
+	*to = append(*to, chat.Message{Role: "assistant"})
+	return n
+}
+
+// turns makes messages of items. Thoughts, text and calls that follow each
+// other are one turn of the model's.
+func turns(items []const inItem, to *Vec[chat.Message]) error {
+	for i := range items {
+		x := &items[i]
+		switch x.Type {
+		case "message", "":
+			if x.Role != "assistant" {
+				m := chat.Message{Role: x.Role}
+				if x.Role == "developer" {
+					m.Role = "system"
+				}
+				if m.Role != "system" && m.Role != "user" {
+					return fmt.Errorf("a message from %q is not supported", x.Role)
+				}
+				if err := inParts(x.Content[:], &m.Parts); err != nil {
+					return err
+				}
+				*to = append(*to, move m)
+				continue
+			}
+			k := mine(to, 2)
+			if err := inParts(x.Content[:], &(*to)[k].Parts); err != nil {
+				return err
+			}
+		case "reasoning":
+			s := unsealed(x.Sealed ?? "")
+			if s == "" {
+				ps := Vec[chat.Part]{}
+				if err := inParts(x.Content[:], &ps); err != nil {
+					return err
+				}
+				for j := range ps {
+					s += ps[j].Text
+				}
+			}
+			if s != "" {
+				k := mine(to, 1)
+				(*to)[k].Thought = s
+			}
+		case "function_call", "custom_tool_call":
+			c := token.Call{ID: x.CallID, Name: flat(x.Namespace ?? "", x.Name), Arguments: x.Arguments}
+			if x.Type == "custom_tool_call" {
+				b, err := json.Marshal(&x.Input)
+				if err != nil {
+					return err
+				}
+				c.Arguments = "{\"input\": " + string(b) + "}"
+			}
+			if err := c.Check(); err != nil {
+				return err
+			}
+			k := mine(to, 3)
+			(*to)[k].Calls = append((*to)[k].Calls, c)
+		case "function_call_output", "custom_tool_call_output":
+			m := chat.Message{Role: "tool", CallID: x.CallID}
+			if err := inParts(x.Output[:], &m.Parts); err != nil {
+				return err
+			}
+			*to = append(*to, move m)
+		default:
+			return fmt.Errorf("input of type %q is not supported", x.Type)
+		}
+	}
+	return nil
+}
+
+func inbound(q *const inRequest, usual engine.Sampling, st token.Style, tags *Vec[tag]) (chat.Request, error) {
+	r := chat.Request{Sampling: usual, Style: st}
+	if q.Previous != nil || !null(q.Conversation) {
+		return _, errors.New("nothing is stored here: send the whole conversation as input")
+	}
+	if q.Background ?? false {
+		return _, errors.New("background is not supported")
+	}
+	if f := q.Text?.Format?.Type ?? "text"; f != "text" {
+		return _, fmt.Errorf("text.format %q is not supported", f)
+	}
+	use, err := choice(q.Choice)
+	if err != nil {
+		return _, err
+	}
+	if err := inTools(q.Tools, "", &r.Tools, tags); err != nil {
+		return _, err
+	}
+	if !use {
+		r.Tools.Clear()
+	}
+	r.OneCall = !(q.Parallel ?? true)
+	if s := q.Instructions; s != nil && s != "" {
+		r.Messages = append(r.Messages, chat.Say("system", s))
+	}
+	s := ""
+	if json.Unmarshal(q.Input[:], &s) == nil && s != "" {
+		r.Messages = append(r.Messages, chat.Say("user", s))
+	} else {
+		items := Vec[inItem]{}
+		if err := json.Unmarshal(q.Input[:], &items); err != nil || len(items) == 0 {
+			return _, errors.New("input must be a string or a list of items")
+		}
+		if err := turns(items, &r.Messages); err != nil {
+			return _, err
+		}
+	}
+	settle(&r.Messages)
+	r.Most = max(0, q.Most ?? 0)
+	if err := within("temperature", q.Temp, 0, 10, &r.Sampling.Temp); err != nil {
+		return _, err
+	}
+	if err := within("top_p", q.TopP, 0, 1, &r.Sampling.TopP); err != nil {
+		return _, err
+	}
+	effort(q.Reasoning?.Effort, &r.Style)
+	return r, nil
+}
+
+// What is sent back.
+
+type outPart struct {
+	Type        string       `json:"type"`
+	Text        string       `json:"text"`
+	Annotations ?Vec[string] `json:"annotations,omitempty"`
+}
+
+type outItem struct {
+	Type      string        `json:"type"`
+	ID        string        `json:"id"`
+	Status    ?string       `json:"status,omitempty"`
+	Role      ?string       `json:"role,omitempty"`
+	Summary   ?Vec[outPart] `json:"summary,omitempty"`
+	Content   ?Vec[outPart] `json:"content,omitempty"`
+	Sealed    ?string       `json:"encrypted_content,omitempty"`
+	CallID    ?string       `json:"call_id,omitempty"`
+	Namespace ?string       `json:"namespace,omitempty"`
+	Name      ?string       `json:"name,omitempty"`
+	Arguments ?string       `json:"arguments,omitempty"`
+	Input     ?string       `json:"input,omitempty"`
+}
+
+type outInputDetails struct {
+	Cached int `json:"cached_tokens"`
+}
+
+type outOutputDetails struct {
+	Reasoning int `json:"reasoning_tokens"`
+}
+
+type outUsage struct {
+	Input         int              `json:"input_tokens"`
+	InputDetails  outInputDetails  `json:"input_tokens_details"`
+	Output        int              `json:"output_tokens"`
+	OutputDetails outOutputDetails `json:"output_tokens_details"`
+	Total         int              `json:"total_tokens"`
+}
+
+type outError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+type outReason struct {
+	Reason string `json:"reason"`
+}
+
+type outHead struct {
+	ID         string
+	Created    int64
+	Model      string
+	Error      ?outError
+	Incomplete ?outReason
+	Usage      ?outUsage
+	Timings    ?apiTimings
+}
+
+type outResponse struct {
+	ID         string               `json:"id"`
+	Object     string               `json:"object"`
+	Created    int64                `json:"created_at"`
+	Status     string               `json:"status"`
+	Model      string               `json:"model"`
+	Output     Vec[json.RawMessage] `json:"output"`
+	Error      ?outError            `json:"error"`
+	Incomplete ?outReason           `json:"incomplete_details"`
+	Store      bool                 `json:"store"`
+	Usage      ?outUsage            `json:"usage"`
+	Timings    ?apiTimings          `json:"timings,omitempty"`
+}
+
+type outEvent struct {
+	Type      string       `json:"type"`
+	Number    int          `json:"sequence_number"`
+	Response  ?outResponse `json:"response,omitempty"`
+	Output    ?int         `json:"output_index,omitempty"`
+	Item      ?json.RawMessage `json:"item,omitempty"`
+	ItemID    ?string      `json:"item_id,omitempty"`
+	Content   ?int         `json:"content_index,omitempty"`
+	Part      ?outPart     `json:"part,omitempty"`
+	Delta     ?string      `json:"delta,omitempty"`
+	Text      ?string      `json:"text,omitempty"`
+	Arguments ?string      `json:"arguments,omitempty"`
+	Input     ?string      `json:"input,omitempty"`
+}
+
+type kind int
+
+const (
+	nothing kind = iota
+	thinking
+	talking
+)
+
+// A teller turns the pieces of a reply into items, and into the events that
+// tell about them, which it leaves in out.
+type teller struct {
+	head   outHead
+	output Vec[string] // the items that are complete, as JSON
+	tags   Vec[tag]
+	seal   bool // the client wants thoughts it can send back
+	number int
+	now    kind
+	id     string // of the item that is being said
+	text   string
+	out    strings.Builder
+}
+
+func written(x *const outItem) string {
+	b, err := json.Marshal(x)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}
+
+func (t *teller) tell(move e outEvent) {
+	e.Number = t.number
+	t.number++
+	b, err := json.Marshal(&e)
+	if err != nil {
+		return
+	}
+	t.out.WriteString("event: " + e.Type + "\ndata: " + string(b) + "\n\n")
+}
+
+func (t *const teller) response(status string) outResponse {
+	h := &t.head
+	r := outResponse{ID: h.ID, Object: "response", Created: h.Created, Status: status, Model: h.Model, Error: h.Error,
+		Incomplete: h.Incomplete, Usage: h.Usage, Timings: h.Timings}
+	for _, x := range t.output {
+		r.Output = append(r.Output, json.RawMessage(Vec[byte](x)))
+	}
+	return r
+}
+
+func (t *teller) about(what string, status string) {
+	r := t.response(status)
+	t.tell(outEvent{Type: what, Response: move r})
+}
+
+func (t *const teller) item(status string) string {
+	if t.now == thinking {
+		x := outItem{Type: "reasoning", ID: t.id, Summary: Vec[outPart]{}}
+		if status == "completed" {
+			x.Content = Vec[outPart]{outPart{Type: "reasoning_text", Text: t.text}}
+			if t.seal {
+				x.Sealed = sealed(t.text)
+			}
+		}
+		return written(&x)
+	}
+	x := outItem{Type: "message", ID: t.id, Status: status, Role: "assistant", Content: Vec[outPart]{}}
+	if status != "in_progress" {
+		x.Content = Vec[outPart]{outPart{Type: "output_text", Text: t.text, Annotations: Vec[string]{}}}
+	}
+	return written(&x)
+}
+
+func (t *const teller) names() (string, outPart) {
+	if t.now == thinking {
+		return "response.reasoning_text", outPart{Type: "reasoning_text", Text: t.text}
+	}
+	return "response.output_text", outPart{Type: "output_text", Text: t.text, Annotations: Vec[string]{}}
+}
+
+func (t *teller) open(k kind) {
+	if t.now == k {
+		return
+	}
+	t.close("completed")
+	t.now, t.text = k, ""
+	t.id = "msg_" + rand.Text()
+	if k == thinking {
+		t.id = "rs_" + rand.Text()
+	}
+	at := len(t.output)
+	t.tell(outEvent{Type: "response.output_item.added", Output: at, Item: json.RawMessage(Vec[byte](t.item("in_progress")))})
+	_, p := t.names()
+	t.tell(outEvent{Type: "response.content_part.added", Output: at, ItemID: t.id, Content: 0, Part: move p})
+}
+
+func (t *teller) close(status string) {
+	if t.now == nothing {
+		return
+	}
+	at := len(t.output)
+	name, p := t.names()
+	t.tell(outEvent{Type: name + ".done", Output: at, ItemID: t.id, Content: 0, Text: t.text})
+	t.tell(outEvent{Type: "response.content_part.done", Output: at, ItemID: t.id, Content: 0, Part: move p})
+	t.finish(t.item(status))
+	t.now = nothing
+}
+
+func (t *teller) finish(x string) {
+	t.tell(outEvent{Type: "response.output_item.done", Output: len(t.output), Item: json.RawMessage(Vec[byte](x))})
+	t.output = append(t.output, x)
+}
+
+func (t *teller) say(k kind, s string) {
+	if s == "" {
+		return
+	}
+	t.open(k)
+	t.text += s
+	name, _ := t.names()
+	t.tell(outEvent{Type: name + ".delta", Output: len(t.output), ItemID: t.id, Content: 0, Delta: s})
+}
+
+func (t *teller) call(c *const token.Call) {
+	t.close("completed")
+	x := outItem{Type: "function_call", ID: "fc_" + rand.Text(), Status: "in_progress", CallID: "call_" + rand.Text(), Name: c.Name}
+	what, part, custom := "response.function_call_arguments", c.Arguments, false
+	for _, g := range t.tags {
+		if g.flat != c.Name {
+			continue
+		}
+		x.Name = g.name
+		if g.space != "" {
+			x.Namespace = g.space
+		}
+		if g.custom {
+			var in struct {
+				Input string `json:"input"`
+			}
+			if json.Unmarshal([]const byte(c.Arguments), &in) == nil {
+				part = in.Input
+			}
+			x.Type, what, custom = "custom_tool_call", "response.custom_tool_call_input", true
+		}
+	}
+	set := func(x *outItem, s string) {
+		if custom {
+			x.Input = s
+		} else {
+			x.Arguments = s
+		}
+	}
+	at := len(t.output)
+	set(&x, "")
+	t.tell(outEvent{Type: "response.output_item.added", Output: at, Item: json.RawMessage(Vec[byte](written(&x)))})
+	set(&x, part)
+	x.Status = "completed"
+	t.tell(outEvent{Type: what + ".delta", Output: at, ItemID: x.ID, Delta: part})
+	e := outEvent{Type: what + ".done", Output: at, ItemID: x.ID}
+	if custom {
+		e.Input = part
+	} else {
+		e.Arguments = part
+	}
+	t.tell(move e)
+	t.finish(written(&x))
+}
+
+func (t *teller) hear(p *const chat.Piece) {
+	if p.Thought == "" && p.Text == "" && p.Call == nil {
+		// A long call is being written. This keeps the client waiting for it.
+		t.about("response.in_progress", "in_progress")
+	}
+	t.say(thinking, p.Thought)
+	t.say(talking, p.Text)
+	if c := p.Call; c != nil {
+		t.call(&c)
+	}
+}
+
+func (t *teller) end(r *const chat.Result) {
+	status := "completed"
+	if r.End == chat.TooLong {
+		status = "incomplete"
+		t.head.Incomplete = outReason{Reason: "max_output_tokens"}
+	}
+	t.close(status)
+	t.head.Usage = outUsage{Input: r.Prompt, InputDetails: {Cached: r.Cached}, Output: r.Tokens, OutputDetails: {Reasoning: r.Thoughts}, Total: r.Prompt + r.Tokens}
+	t.head.Timings = timings(r)
+	t.about("response."+status, status)
+}
+
+func (t *teller) fail(why string) {
+	code := "server_error"
+	if strings.Contains(why, "do not fit a context") {
+		code = "context_length_exceeded" // clients make the conversation shorter then
+	}
+	t.head.Error = outError{Code: code, Message: why}
+	t.about("response.failed", "failed")
+}
+
+async func (d *const desk) respond(w *http.ResponseWriter, r *http.Request) {
+	body := d.body(w, r)
+	if body == nil {
+		return
+	}
+	var q inRequest
+	if err := json.Unmarshal(body[:], &q); err != nil {
+		refuse(w, http.StatusBadRequest, "the body is not a request: "+err.Error())
+		return
+	}
+	now := time.Now()
+	t := teller{head: {ID: "resp_" + rand.Text(), Created: now.Unix(), Model: d.opt.Name}}
+	for _, s := range q.Include {
+		t.seal = t.seal || s == "reasoning.encrypted_content"
+	}
+	req, err := inbound(&q, d.opt.Usual, token.Style{Think: d.opt.Think, Date: now.Format("2006-01-02")}, &t.tags)
+	if err != nil {
+		refuse(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	at := d.submit(w, move req)
+	if at == nil {
+		return
+	}
+	if q.Stream {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		t.about("response.created", "in_progress")
+		t.about("response.in_progress", "in_progress")
+		w.Write([]const byte(t.out.String()))
+		rc := http.NewResponseController(w)
+		if err := await rc.Flush(); err != nil {
+			return
+		}
+	}
+	t.out.Reset()
+	for done := false; !done; {
+		await at.box.bell.Wait(d.rt)
+		es := Vec[event]{}
+		at.box.news.With(func(v *Vec[event]) { mem.Swap(v, &es) })
+		for i := range es {
+			e := &es[i]
+			if e.err != "" {
+				if !q.Stream {
+					refuse(w, http.StatusBadRequest, e.err)
+					return
+				}
+				t.fail(e.err)
+				done = true
+			} else if x := e.end; x != nil {
+				t.end(&x)
+				done = true
+			} else {
+				t.hear(&e.Piece)
+			}
+		}
+		if q.Stream {
+			w.Write([]const byte(t.out.String()))
+			rc := http.NewResponseController(w)
+			if err := await rc.Flush(); err != nil {
+				return
+			}
+		}
+		t.out.Reset()
+	}
+	if !q.Stream {
+		x := t.response(t.status())
+		answer(w, http.StatusOK, &x)
+	}
+}
+
+func (t *const teller) status() string {
+	if t.head.Incomplete != nil {
+		return "incomplete"
+	}
+	return "completed"
+}

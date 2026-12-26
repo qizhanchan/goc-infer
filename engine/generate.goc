@@ -22,6 +22,7 @@ type Image struct {
 type Prompt struct {
 	Tokens Vec[int32]
 	Images Vec[Image]
+	Common int // other prompts may well start with this many of the same tokens
 }
 
 type span struct{ from, n int }
@@ -183,8 +184,10 @@ func (e *Engine) Generate(p *const Prompt, n int, s *const Sampling, f func(t in
 	t0 := metal.Now()
 	for i := keep; i < at; {
 		m := min(e.Opt.Batch, at-i)
-		if mark := at - tailTokens; e.q4 != nil && i < mark {
-			m = min(m, mark-i)
+		for _, mark := range [...]int{p.Common, at - tailTokens} {
+			if e.q4 != nil && i < mark {
+				m = min(m, mark-i)
+			}
 		}
 		w := wantLast
 		if i+m < at {
@@ -200,7 +203,7 @@ func (e *Engine) Generate(p *const Prompt, n int, s *const Sampling, f func(t in
 		}
 		i += m
 		e.valid = i
-		if i == at-tailTokens {
+		if i == at-tailTokens || i == p.Common {
 			if err := e.remember(i); err != nil {
 				return _, err
 			}

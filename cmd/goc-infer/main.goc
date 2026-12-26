@@ -153,7 +153,7 @@ func tokenize(model string, path string, prompt string) error {
 	ids := Vec[int32]{}
 	if prompt != "" {
 		ms := Vec[token.Message]{token.Say("user", prompt)}
-		c, err := t.Chat(f.Str("general.architecture"), ms, token.Style{})
+		c, err := t.Chat(f.Str("general.architecture"), ms, Vec[token.Tool]{}, token.Style{})
 		if err != nil {
 			return err
 		}
@@ -205,7 +205,7 @@ func run(model string, opt engine.Options, prompt string, talk bool, n int, out 
 	p := engine.Prompt{}
 	if talk {
 		ms := Vec[token.Message]{token.Say("user", prompt)}
-		c, err := t.Chat(e.Cfg.Arch, ms, token.Style{})
+		c, err := t.Chat(e.Cfg.Arch, ms, Vec[token.Tool]{}, token.Style{})
 		if err != nil {
 			return err
 		}
@@ -294,7 +294,8 @@ func talk(m *chat.Model, system string, r *chat.Request) error {
 		next.Parts = append(next.Parts, chat.Part{Text: line})
 		r.Messages = append(r.Messages, mem.Replace(&next, chat.Message{Role: "user"}))
 		thought, text := "", ""
-		s, err := m.Reply(r, func(a string, b string) bool {
+		s, err := m.Reply(r, func(p chat.Piece) bool {
+			a, b := p.Thought, p.Text
 			if a != "" {
 				if thought == "" {
 					o.WriteString("\x1b[2m")
@@ -516,7 +517,7 @@ func main() {
 	args := os.Args()
 	if len(args) < 3 {
 		w := os.Stderr()
-	fmt.Fprintln(&w, "usage: goc-infer chat|serve|run|bench|prof|dump|tokenize model.gguf [flags]\n       goc-infer import ollama-model -o model.gguf [-draft draft.gguf] [-vision vision.gguf]")
+		fmt.Fprintln(&w, "usage: goc-infer chat|serve|run|bench|prof|dump|tokenize model.gguf [flags]\n       goc-infer import ollama-model -o model.gguf [-draft draft.gguf] [-vision vision.gguf]")
 		os.Exit(2)
 	}
 	fs := flag.NewFlagSet(args[1], flag.ExitOnError)

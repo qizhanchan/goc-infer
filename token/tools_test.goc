@@ -1,0 +1,98 @@
+package token
+
+import (
+	"strings"
+	"testing"
+)
+
+const runSchema = `{"type":"object","properties":{"cmd":{"type":"string"},"n":{"type":"integer"},"o":{"type":"object"},"b":{"type":"boolean"},"s":{"type":["string","null"]}},"required":["cmd"]}`
+
+func someTools() Vec[Tool] {
+	return Vec[Tool]{Tool{Name: "run", Description: "Runs \u00e9 \"it\"\n", Parameters: `{"type":"object","properties":{"cmd":{"type":"string"},"n":{"type":"integer"},"o":{"type":"object"}},"required":["cmd"]}`},
+		Tool{Name: "now", Description: "N", Parameters: ` { "type" : "object","properties":{}}`}}
+}
+
+func TestChatTools(t *testing.T) {
+	k := tiny("<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>")
+	ms := Vec[Message]{Say("system", "D"), Say("user", "U"), Message{Role: "assistant", Thought: "T\n", Parts: {Part{Text: "A\n"}}, Calls: {
+		Call{Name: "run", Arguments: `{"cmd":"a\n\"b\" \u00e9","n":3,"o":{"x":[1,2],"y":"z"}}`}, Call{Name: "now", Arguments: "{}"}}},
+	Say("tool", "R1\n"), Say("tool", "R2")}
+	c, err := k.Chat("qwen4exp", ms, someTools(), Style{Think: "high"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// What llama.cpp makes of the model's own template.
+	want := "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"run\", \"description\": \"Runs \u00e9 \\\"it\\\"\\n\", \"parameters\": {\"type\": \"object\", \"properties\": {\"cmd\": {\"type\": \"string\"}, \"n\": {\"type\": \"integer\"}, \"o\": {\"type\": \"object\"}}, \"required\": [\"cmd\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"now\", \"description\": \"N\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nD<|im_end|>\n<|im_start|>user\nU<|im_end|>\n<|im_start|>assistant\n<think>T</think>A<tool_call>\n<function=run>\n<parameter=cmd>\na\n\"b\" \u00e9\n</parameter>\n<parameter=n>\n3\n</parameter>\n<parameter=o>\n{\"x\": [1, 2], \"y\": \"z\"}\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=now>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nR1\n\n<|im_end|>\n<|im_start|>tool\nR2\n<|im_end|>\n<|im_start|>assistant\n<think>"
+	if s := k.Decode(c.Tokens); s != want {
+		t.Errorf("%q", s)
+	}
+	if s := k.Decode(c.Tokens[:c.Common]); !strings.HasSuffix(s, "\nD<|im_end|>\n") {
+		t.Errorf("in common: %q", s)
+	}
+	if _, err := k.Chat("qwen3", ms, someTools(), Style{Think: "off"}); err == nil {
+		t.Error("tools for a model whose format is not known")
+	}
+}
+
+func TestParseCall(t *testing.T) {
+	ts := Vec[Tool]{Tool{Name: "run", Parameters: runSchema}}
+	for _, x := range [...][2]string{
+		{"\n<function=run>\n<parameter=cmd>\nls -la\n</parameter>\n<parameter=n>\n3\n</parameter>\n</function>\n", `{"cmd": "ls -la", "n": 3}`},
+		{"<function=run></function>", `{}`},
+		{"<function=run>\n<parameter=cmd>\n\n</parameter>\n</function>", `{"cmd": ""}`},
+		{"<function=run>\n<parameter=cmd>\n\n  a\n\n</parameter>\n</function>", `{"cmd": "\n  a\n"}`},
+		{"<function=run>\n<parameter=cmd>\n123\n</parameter>\n</function>", `{"cmd": "123"}`},
+		{"<function=run>\n<parameter=cmd>\necho '</parameter>' x\n</parameter> y\n</parameter>\n</function>", `{"cmd": "echo '</parameter>' x\n</parameter> y"}`},
+		{"<function=run>\n<parameter=o>\n{\"a\": [1]}\n</parameter>\n<parameter=b>\nTrue\n</parameter>\n<parameter=s>\nnull\n</parameter>\n</function>", `{"o": {"a": [1]}, "b": true, "s": null}`},
+		{"<function=run>\n<parameter=n>\nmany\n</parameter>\n</function>", `{"n": "many"}`},
+		{"<function=other>\n<parameter=x>\n5\n</parameter>\n</function>", `{"x": "5"}`},
+		{"<function=run>\n<parameter=cmd>\na\t\"\\\x01\n</parameter>\n</function>", `{"cmd": "a\t\"\\\u0001"}`},
+	} {
+		c, ok := parseCall(x[0], ts)
+		if !ok || c.Arguments != x[1] || c.Check() != nil {
+			t.Errorf("%q: %v %s", x[0], ok, c.Arguments)
+		}
+	}
+	for _, s := range [...]string{"", "ls", "<function=run", "<function=>\n</function>", "<function=run>\n<parameter=cmd>\nls", "<function=run>\n<parameter=cmd>\na\n</parameter>\n<parameter=cmd>\nb\n</parameter>\n</function>"} {
+		if _, ok := parseCall(s, ts); ok {
+			t.Errorf("%q is a call", s)
+		}
+	}
+}
+
+// What the model wrote has to come back as the same tokens: the cache of the
+// conversation depends on it.
+func TestCallRoundTrip(t *testing.T) {
+	ts := Vec[Tool]{Tool{Name: "run", Parameters: runSchema}}
+	for _, s := range [...]string{
+		"\n<function=run>\n<parameter=cmd>\ncat > a.go <<'E'\npackage a\n\nE\n</parameter>\n<parameter=n>\n10\n</parameter>\n</function>\n",
+		"\n<function=run>\n<parameter=cmd>\n\n</parameter>\n<parameter=o>\n{\"a\": [1, \"\u00e9\"]}\n</parameter>\n</function>\n",
+	} {
+		c, ok := parseCall(s, ts)
+		x, err := c.inside()
+		if !ok || err != nil || x != s {
+			t.Errorf("%q became %q", s, x)
+		}
+	}
+}
+
+func TestHearCalls(t *testing.T) {
+	k := tiny("<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>")
+	ids, err := k.Encode("<think>T</think>A<tool_call>\n<function=run>\n<parameter=cmd>\nx <think> <tool_call>\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=now>\n</function>\n</tool_call><tool_call>no</tool_call>", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := k.Listen("qwen4exp", someTools())
+	a, b := "", ""
+	for _, id := range ids {
+		x, y := l.Hear(id)
+		a += x
+		b += y
+	}
+	if a != "T" || b != "A<tool_call>no</tool_call>" || len(l.Calls) != 2 || l.Thought != 1 {
+		t.Fatalf("%q %q %d %d", a, b, len(l.Calls), l.Thought)
+	}
+	if l.Calls[0].Arguments != `{"cmd": "x <think> <tool_call>"}` || l.Calls[1].Name != "now" {
+		t.Errorf("%s", l.Calls[0].Arguments)
+	}
+}

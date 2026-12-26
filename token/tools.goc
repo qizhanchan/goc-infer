@@ -1,0 +1,336 @@
+package token
+
+import (
+	"encoding/json"
+	"errors"
+	"strings"
+)
+
+// A Tool is a function the model may ask to have called.
+type Tool struct {
+	Name        string
+	Description string
+	Parameters  string // a JSON schema of an object, or empty
+}
+
+// A Call is the model asking for it.
+type Call struct {
+	ID        string // tells calls apart; the model does not see it
+	Name      string
+	Arguments string // a JSON object
+}
+
+// A member of a JSON object, its value as it was written.
+type member struct {
+	key, value string
+}
+
+// after gives where the JSON value that starts at i ends. The text is valid.
+func after(s string, i int) int {
+	deep := 0
+	for i < len(s) {
+		switch s[i] {
+		case '"':
+			for i++; i < len(s) && s[i] != '"'; i++ {
+				if s[i] == '\\' {
+					i++
+				}
+			}
+		case '{', '[':
+			deep++
+		case '}', ']':
+			if deep == 0 {
+				return i
+			}
+			deep--
+		case ',', ':':
+			if deep == 0 {
+				return i
+			}
+		}
+		i++
+	}
+	return i
+}
+
+// members gives what is in a JSON object, in its order.
+func members(s string) (Vec[member], error) {
+	s = strings.TrimSpace(s)
+	if !json.Valid([]const byte(s)) || s[0] != '{' {
+		return _, errors.New("token: not a JSON object")
+	}
+	r := Vec[member]{}
+	for i := 1; ; {
+		k := after(s, i)
+		if k >= len(s) || s[k] != ':' {
+			return move r, nil
+		}
+		v := after(s, k+1)
+		m := member{value: strings.TrimSpace(s[k+1 : v])}
+		if err := json.Unmarshal([]const byte(s[i:k]), &m.key); err != nil {
+			return _, err
+		}
+		r = append(r, m)
+		i = v + 1
+	}
+}
+
+func find(ms []const member, key string) string {
+	for _, m := range ms {
+		if m.key == key {
+			return m.value
+		}
+	}
+	return ""
+}
+
+// quote writes a string as JSON with nothing escaped that need not be.
+func quote(b *strings.Builder, s string) {
+	const hex = "0123456789abcdef"
+	b.WriteByte('"')
+	for i := range len(s) {
+		c := s[i]
+		switch c {
+		case '"', '\\':
+			b.WriteByte('\\')
+			b.WriteByte(c)
+		case '\n':
+			b.WriteString("\\n")
+		case '\r':
+			b.WriteString("\\r")
+		case '\t':
+			b.WriteString("\\t")
+		case '\b':
+			b.WriteString("\\b")
+		case '\f':
+			b.WriteString("\\f")
+		default:
+			if c < 0x20 {
+				b.WriteString("\\u00")
+				b.WriteByte(hex[c>>4])
+				b.WriteByte(hex[c&15])
+			} else {
+				b.WriteByte(c)
+			}
+		}
+	}
+	b.WriteByte('"')
+}
+
+// spaced writes valid JSON the way Python does, which is how models saw it in
+// training: a space after each comma and colon, and text as it is.
+func spaced(b *strings.Builder, s string) error {
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; c {
+		case ' ', '\n', '\r', '\t':
+		case ',', ':':
+			b.WriteByte(c)
+			b.WriteByte(' ')
+		case '"':
+			from := i
+			for i++; s[i] != '"'; i++ {
+				if s[i] == '\\' {
+					i++
+				}
+			}
+			x := ""
+			if err := json.Unmarshal([]const byte(s[from:i+1]), &x); err != nil {
+				return err
+			}
+			quote(b, x)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return nil
+}
+
+// Check says what is wrong with a tool.
+func (t *const Tool) Check() error {
+	if t.Name == "" || strings.ContainsAny(t.Name, "<> \t\r\n") {
+		return errors.New("a tool needs a name without spaces")
+	}
+	if t.Parameters != "" {
+		if _, err := members(t.Parameters); err != nil {
+			return errors.New("the parameters of tool " + t.Name + " are not a JSON object")
+		}
+	}
+	return nil
+}
+
+// Check says what is wrong with a call.
+func (c *const Call) Check() error {
+	if c.Name == "" || strings.ContainsAny(c.Name, "<> \t\r\n") {
+		return errors.New("a tool call needs a name without spaces")
+	}
+	if strings.TrimSpace(c.Arguments) != "" {
+		if _, err := members(c.Arguments); err != nil {
+			return errors.New("the arguments of a call of " + c.Name + " are not a JSON object")
+		}
+	}
+	return nil
+}
+
+// toolForm is how Qwen 4 is told to write a call, between <tool_call> and
+// </tool_call>.
+const toolForm = "\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n"
+
+// toolList is what Qwen 4 is told about its tools before that.
+func toolList(ts []const Tool) (string, error) {
+	var b strings.Builder
+	b.WriteString("# Tools\n\nYou may call one or more functions to assist with the user query.\n\n" +
+		"You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n")
+	for i := range ts {
+		t := &ts[i]
+		b.WriteString("{\"type\": \"function\", \"function\": {\"name\": ")
+		quote(&b, t.Name)
+		if t.Description != "" {
+			b.WriteString(", \"description\": ")
+			quote(&b, t.Description)
+		}
+		if t.Parameters != "" {
+			b.WriteString(", \"parameters\": ")
+			if err := spaced(&b, t.Parameters); err != nil {
+				return "", err
+			}
+		}
+		b.WriteString("}}\n")
+	}
+	b.WriteString("</tools>\n\nIf you choose to call a function, use exactly this format:\n")
+	return b.String(), nil
+}
+
+// inside gives a call as it stands between <tool_call> and </tool_call>.
+func (c *const Call) inside() (string, error) {
+	var b strings.Builder
+	b.WriteString("\n<function=" + c.Name + ">\n")
+	if strings.TrimSpace(c.Arguments) != "" {
+		ms, err := members(c.Arguments)
+		if err != nil {
+			return "", err
+		}
+		for _, m := range ms {
+			b.WriteString("<parameter=" + m.key + ">\n")
+			if m.value[0] == '"' {
+				x := ""
+				if err := json.Unmarshal([]const byte(m.value), &x); err != nil {
+					return "", err
+				}
+				b.WriteString(x)
+			} else if err := spaced(&b, m.value); err != nil {
+				return "", err
+			}
+			b.WriteString("\n</parameter>\n")
+		}
+	}
+	b.WriteString("</function>\n")
+	return b.String(), nil
+}
+
+// typed gives a parameter as JSON. The model writes text without quotes, so
+// the tool's schema has to say what is text.
+func typed(schema string, key string, x string) string {
+	kind := ""
+	if ps, err := members(schema); err == nil {
+		if qs, err := members(find(ps, "properties")); err == nil {
+			if p := find(qs, key); p != "" {
+				if rs, err := members(p); err == nil {
+					kind = find(rs, "type")
+				}
+			}
+		}
+	}
+	v := strings.TrimSpace(x)
+	text := strings.Contains(kind, "\"string\"")
+	switch {
+	case text && strings.Contains(kind, "\"null\"") && v == "null":
+		return v
+	case text:
+	case v == "True" && strings.Contains(kind, "\"boolean\""):
+		return "true"
+	case v == "False" && strings.Contains(kind, "\"boolean\""):
+		return "false"
+	case v == "":
+	case kind == "" && v[0] != '{' && v[0] != '[':
+		// Nobody said what it is.
+	case json.Valid([]const byte(v)):
+		return v
+	}
+	var b strings.Builder
+	quote(&b, x)
+	return b.String()
+}
+
+// parseCall reads what stands between <tool_call> and </tool_call>.
+func parseCall(s string, tools []const Tool) (Call, bool) {
+	const fn, par, end = "<function=", "<parameter=", "</parameter>"
+	s = strings.TrimSpace(s)
+	i := strings.IndexByte(s, '>')
+	if !strings.HasPrefix(s, fn) || i < 0 {
+		return Call{}, false
+	}
+	c := Call{Name: strings.TrimSpace(s[len(fn):i])}
+	if c.Check() != nil {
+		return Call{}, false
+	}
+	schema := ""
+	for k := range tools {
+		if tools[k].Name == c.Name {
+			schema = tools[k].Parameters
+		}
+	}
+	s = s[i+1:]
+	var b strings.Builder
+	b.WriteByte('{')
+	seen := Vec[string]{}
+	for {
+		s = strings.TrimLeft(s, " \t\r\n")
+		if !strings.HasPrefix(s, par) {
+			break
+		}
+		i := strings.IndexByte(s, '>')
+		if i < 0 {
+			return Call{}, false
+		}
+		key := s[len(par):i]
+		s = strings.TrimPrefix(s[i+1:], "\n")
+		// The text may have the end mark in it: the right one is before another
+		// parameter or the end of the call.
+		cut, next := -1, 0
+		for from := 0; ; {
+			k := strings.Index(s[from:], end)
+			if k < 0 {
+				break
+			}
+			k += from
+			from = k + len(end)
+			rest := strings.TrimLeft(s[from:], " \t\r\n")
+			if rest == "" || strings.HasPrefix(rest, par) || strings.HasPrefix(rest, "</function>") {
+				cut, next = k, from
+				break
+			}
+		}
+		if cut < 0 {
+			return Call{}, false
+		}
+		x := strings.TrimSuffix(s[:cut], "\n")
+		s = s[next:]
+		for _, k := range seen {
+			if k == key {
+				return Call{}, false
+			}
+		}
+		if len(seen) > 0 {
+			b.WriteString(", ")
+		}
+		seen = append(seen, key)
+		quote(&b, key)
+		b.WriteString(": " + typed(schema, key, x))
+	}
+	if s != "" && !strings.HasPrefix(s, "</function>") {
+		return Call{}, false
+	}
+	b.WriteByte('}')
+	c.Arguments = b.String()
+	return c, true
+}

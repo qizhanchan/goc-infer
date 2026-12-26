@@ -1,6 +1,7 @@
 package token
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"unicode/utf8"
@@ -15,9 +16,10 @@ type Part struct {
 
 // A Message is one turn. Thought is the reasoning before an assistant's reply.
 type Message struct {
-	Role    string // system, user or assistant
+	Role    string // system, user, assistant, or tool: what a call gave
 	Thought string
 	Parts   Vec[Part]
+	Calls   Vec[Call] // what the assistant asked for after what it said
 }
 
 // Say makes a message of text.
@@ -60,11 +62,13 @@ func (s Style) strength() (int, error) {
 type Chat struct {
 	Tokens Vec[int32]
 	Images Vec[int]
+	Common int // tokens up to the end of the first message, if it is the system's: other conversations may start the same
 }
 
 // A script puts structure and text together. Text never becomes structure:
 // only mark makes special tokens.
 type script struct {
+	given int // messages so far
 	pic  [3]string // before a picture, for each of its tokens, and after it
 	t    *const Tokenizer
 	out  Chat
@@ -223,7 +227,7 @@ func (s *script) chatML(ms []const Message, st Style) error {
 
 // qwen4 is the format of Qwen 4: it is told how much to think, and sees its
 // old thoughts.
-func (s *script) qwen4(ms []const Message, st Style) error {
+func (s *script) qwen4(ms []const Message, tools []const Tool, st Style) error {
 	effort := "high"
 	switch st.Think {
 	case "off", "low":
@@ -232,12 +236,35 @@ func (s *script) qwen4(ms []const Message, st Style) error {
 		effort = "xhigh"
 	}
 	turn := func(role string, m ?*const Message) error {
+		if m != nil {
+			s.given++
+		}
+		if s.out.Common == 0 && (role != "system" || s.given == 2) {
+			if err := s.flush(); err != nil {
+				return err
+			}
+			s.out.Common = len(s.out.Tokens)
+		}
 		if err := s.mark("<|im_start|>"); err != nil {
 			return err
 		}
 		s.say(role + "\n")
 		if m == nil {
 			s.say("Reasoning effort is set to " + effort + ".")
+			if len(tools) > 0 {
+				x, err := toolList(tools)
+				if err != nil {
+					return err
+				}
+				s.say("\n\n" + x)
+				if err := s.mark("<tool_call>"); err != nil {
+					return err
+				}
+				s.say(toolForm)
+				if err := s.mark("</tool_call>"); err != nil {
+					return err
+				}
+			}
 		} else if role == "assistant" {
 			if err := s.mark("<think>"); err != nil {
 				return err
@@ -247,8 +274,24 @@ func (s *script) qwen4(ms []const Message, st Style) error {
 				return err
 			}
 			s.say(strings.TrimSpace(m.text()))
+			for i := range m.Calls {
+				x, err := m.Calls[i].inside()
+				if err != nil {
+					return err
+				}
+				if err := s.mark("<tool_call>"); err != nil {
+					return err
+				}
+				s.say(x)
+				if err := s.mark("</tool_call>"); err != nil {
+					return err
+				}
+			}
 		} else if err := s.parts(m); err != nil {
 			return err
+		}
+		if role == "tool" {
+			s.say("\n")
 		}
 		if err := s.mark("<|im_end|>"); err != nil {
 			return err
@@ -277,15 +320,23 @@ func (s *script) qwen4(ms []const Message, st Style) error {
 	return nil
 }
 
+// Calls says whether models of an architecture can be given tools here.
+func Calls(arch string) bool { return arch == "qwen4exp" }
+
 // Chat renders a conversation the way a model was trained to see it, up to
 // where the next reply starts.
-func (t *const Tokenizer) Chat(arch string, ms []const Message, st Style) (Chat, error) {
+func (t *const Tokenizer) Chat(arch string, ms []const Message, tools []const Tool, st Style) (Chat, error) {
+	uses := len(tools) > 0
 	for i := range ms {
+		uses = uses || len(ms[i].Calls) > 0 || ms[i].Role == "tool"
 		switch ms[i].Role {
-		case "system", "user", "assistant":
+		case "system", "user", "assistant", "tool":
 		default:
 			return _, fmt.Errorf("token: a message from %q is not supported", ms[i].Role)
 		}
+	}
+	if uses && !Calls(arch) {
+		return _, errors.New("token: tools are only supported with Qwen 4")
 	}
 	s := script{t: t, pic: {"<|image_start|>", "<|patch|>", "<|image_end|>"}}
 	if arch == "qwen4exp" {
@@ -299,7 +350,7 @@ func (t *const Tokenizer) Chat(arch string, ms []const Message, st Style) (Chat,
 			return _, e
 		}
 		if arch == "qwen4exp" {
-			err = s.qwen4(ms, st)
+			err = s.qwen4(ms, tools, st)
 		} else {
 			err = s.chatML(ms, st)
 		}
@@ -316,10 +367,15 @@ const (
 	body    channel = iota // for the user
 	thought                // the model's reasoning
 	header                 // says which of them comes next
+	call                   // a tool to be called
 )
 
-// A Listener splits the tokens of a reply into thoughts and answer.
+// A Listener splits the tokens of a reply into thoughts, answer and calls.
 type Listener struct {
+	Calls   Vec[Call] // the calls that are complete; the owner may take them
+	Thought int       // tokens of thoughts so far
+	tools   []const Tool
+	before  channel // where a call began
 	t     *const Tokenizer
 	muse  bool
 	at    channel
@@ -328,18 +384,44 @@ type Listener struct {
 	fresh bool      // white space is dropped until something else comes
 }
 
-func (t *const Tokenizer) Listen(arch string) Listener {
-	l := Listener{t: t, muse: arch == "muse-glimmer"}
+func (t *const Tokenizer) Listen(arch string, tools []const Tool) Listener {
+	l := Listener{t: t, tools: tools, muse: arch == "muse-glimmer"}
 	if l.muse {
 		l.at = header
 	}
 	return l
 }
 
+// Calling says whether the model is in the middle of a call.
+func (l *const Listener) Calling() bool { return l.at == call }
+
 // Hear takes the next token and gives what it adds to the thoughts and to the
 // answer.
 func (l *Listener) Hear(id int32) (string, string) {
 	s := l.t.Piece(id)
+	if l.at == call {
+		// Anything may be in the text of a parameter, except the end.
+		if s != "</tool_call>" {
+			l.head += s
+			return "", ""
+		}
+		x := l.head
+		l.at, l.head = l.before, ""
+		if c, ok := parseCall(x, l.tools); ok {
+			l.at, l.fresh = body, true
+			l.Calls = append(l.Calls, c)
+			return "", ""
+		}
+		// Not a call after all: show what there is.
+		x = "<tool_call>" + x + s
+		if l.at == thought {
+			return x, ""
+		}
+		return "", x
+	}
+	if l.at == thought && s != "</think>" {
+		l.Thought++
+	}
 	if &l.t.special[s] != nil && l.t.special[s] == id {
 		l.held.Clear()
 		switch s {
@@ -347,6 +429,10 @@ func (l *Listener) Hear(id int32) (string, string) {
 			l.at, l.fresh = thought, true
 		case "</think>":
 			l.at, l.fresh = body, true
+		case "<tool_call>":
+			if len(l.tools) > 0 {
+				l.before, l.at, l.head = l.at, call, ""
+			}
 		case "<|start|>":
 			l.at, l.head = header, ""
 		case "<|message|>":

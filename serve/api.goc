@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/qizhanchan/goc-infer/chat"
@@ -30,7 +31,31 @@ type apiMessage struct {
 	Role      string          `json:"role"`
 	Content   json.RawMessage `json:"content"`
 	Reasoning ?string         `json:"reasoning_content"`
-	ToolCalls json.RawMessage `json:"tool_calls"`
+	ToolCalls Vec[apiCall]    `json:"tool_calls"`
+	CallID    string          `json:"tool_call_id"`
+}
+
+type apiCalled struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+type apiCall struct {
+	Index    ?int      `json:"index,omitempty"`
+	ID       string    `json:"id"`
+	Type     string    `json:"type"`
+	Function apiCalled `json:"function"`
+}
+
+type apiFunction struct {
+	Name        string          `json:"name"`
+	Description ?string         `json:"description"`
+	Parameters  json.RawMessage `json:"parameters"`
+}
+
+type apiTool struct {
+	Type     string       `json:"type"`
+	Function ?apiFunction `json:"function"`
 }
 
 type apiStreamOptions struct {
@@ -59,7 +84,9 @@ type apiRequest struct {
 	Stop      json.RawMessage   `json:"stop"`
 	Effort    ?string           `json:"reasoning_effort"`
 	N         ?int              `json:"n"`
-	Tools     json.RawMessage   `json:"tools"`
+	Tools     Vec[apiTool]      `json:"tools"`
+	Choice    json.RawMessage   `json:"tool_choice"`
+	Parallel  ?bool             `json:"parallel_tool_calls"`
 	Format    ?apiFormat        `json:"response_format"`
 	Logprobs  json.RawMessage   `json:"logprobs"`
 }
@@ -84,9 +111,18 @@ func message(m *const apiMessage) (chat.Message, error) {
 	if m.Role == "developer" {
 		r.Role = "system"
 	}
-	if !null(m.ToolCalls) {
-		return _, errors.New("tool calls are not supported")
+	for i := range m.ToolCalls {
+		c := &m.ToolCalls[i]
+		if c.Type != "function" && c.Type != "" {
+			return _, fmt.Errorf("tool calls of type %q are not supported", c.Type)
+		}
+		x := token.Call{ID: c.ID, Name: c.Function.Name, Arguments: c.Function.Arguments}
+		if err := x.Check(); err != nil {
+			return _, err
+		}
+		r.Calls = append(r.Calls, x)
 	}
+	r.CallID = m.CallID
 	if null(m.Content) {
 		return r, nil
 	}
@@ -117,6 +153,77 @@ func message(m *const apiMessage) (chat.Message, error) {
 	return r, nil
 }
 
+func order(ids []const string, m *const chat.Message) int {
+	if p := slices.Index(ids, m.CallID); p >= 0 {
+		return p
+	}
+	return len(ids)
+}
+
+// settle puts what calls gave in the order of the calls, as models expect it.
+func settle(ms *Vec[chat.Message]) {
+	ids := Vec[string]{}
+	for i := 0; i < len(*ms); i++ {
+		if (*ms)[i].Role != "tool" {
+			ids.Clear()
+			for _, c := range (*ms)[i].Calls {
+				ids = append(ids, c.ID)
+			}
+			continue
+		}
+		n := i
+		for n < len(*ms) && (*ms)[n].Role == "tool" {
+			n++
+		}
+		for a := i + 1; a < n; a++ {
+			for b := a; b > i && order(ids, &(*ms)[b]) < order(ids, &(*ms)[b-1]); b-- {
+				x := ms.Remove(b)
+				ms.Insert(b-1, move x)
+			}
+		}
+		i = n - 1
+	}
+}
+
+// function checks a tool that is a function.
+func function(name string, about string, schema json.RawMessage) (token.Tool, error) {
+	t := token.Tool{Name: name, Description: about}
+	if !null(schema) {
+		t.Parameters = string(schema[:])
+	}
+	if err := t.Check(); err != nil {
+		return _, err
+	}
+	return t, nil
+}
+
+// choice reads tool_choice. It gives whether tools may be used.
+func choice(m json.RawMessage) (bool, error) {
+	s := "auto"
+	if !null(m) && json.Unmarshal(m[:], &s) != nil {
+		s = "a certain tool"
+	}
+	switch s {
+	case "auto":
+		return true, nil
+	case "none":
+		return false, nil
+	}
+	return false, fmt.Errorf("tool_choice %q is not supported, only auto and none", s)
+}
+
+func effort(e ?string, st *token.Style) {
+	if e != nil {
+		st.Think = e
+		switch e {
+		case "none", "minimal":
+			st.Think = "off"
+		case "xhigh":
+			st.Think = "max"
+		}
+	}
+}
+
 func within(what string, v ?float64, lo float64, hi float64, to *float64) error {
 	if v != nil {
 		if math.IsNaN(v) || v < lo || v > hi {
@@ -134,9 +241,25 @@ func request(q *const apiRequest, talk bool, usual engine.Sampling, st token.Sty
 	if (q.N ?? 1) != 1 {
 		return _, errors.New("n other than 1 is not supported")
 	}
-	if !null(q.Tools) {
-		return _, errors.New("tools are not supported")
+	use, err := choice(q.Choice)
+	if err != nil {
+		return _, err
 	}
+	for i := range q.Tools {
+		t := &q.Tools[i]
+		if t.Type != "function" || t.Function == nil {
+			return _, fmt.Errorf("tools of type %q are not supported", t.Type)
+		}
+		f := &t.Function
+		x, err := function(f.Name, f.Description ?? "", slices.Clone(f.Parameters))
+		if err != nil {
+			return _, err
+		}
+		if use {
+			r.Tools = append(r.Tools, x)
+		}
+	}
+	r.OneCall = !(q.Parallel ?? true)
 	if !null(q.Logprobs) {
 		return _, errors.New("logprobs are not supported")
 	}
@@ -154,6 +277,7 @@ func request(q *const apiRequest, talk bool, usual engine.Sampling, st token.Sty
 			}
 			r.Messages = append(r.Messages, move m)
 		}
+		settle(&r.Messages)
 	} else {
 		r.Text = q.Prompt ?? ""
 		if r.Text == "" {
@@ -189,15 +313,7 @@ func request(q *const apiRequest, talk bool, usual engine.Sampling, st token.Sty
 	if k := q.Seed; k != nil {
 		s.Seed = uint64(k)
 	}
-	if e := q.Effort; e != nil {
-		r.Style.Think = e
-		if e == "none" || e == "minimal" {
-			r.Style.Think = "off"
-		}
-		if e == "xhigh" {
-			r.Style.Think = "max"
-		}
-	}
+	effort(q.Effort, &r.Style)
 	if !null(q.Stop) {
 		one := ""
 		if json.Unmarshal(q.Stop[:], &one) == nil {
@@ -236,6 +352,7 @@ type apiDelta struct {
 	Role      ?string `json:"role,omitempty"`
 	Content   ?string `json:"content,omitempty"`
 	Reasoning ?string `json:"reasoning_content,omitempty"`
+	ToolCalls ?Vec[apiCall] `json:"tool_calls,omitempty"`
 }
 
 type apiChoice struct {

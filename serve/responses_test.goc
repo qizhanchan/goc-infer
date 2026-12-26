@@ -1,0 +1,118 @@
+package serve
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/qizhanchan/goc-infer/chat"
+	"github.com/qizhanchan/goc-infer/engine"
+	"github.com/qizhanchan/goc-infer/token"
+)
+
+func readIn(body string, tags *Vec[tag]) (chat.Request, error) {
+	var q inRequest
+	if err := json.Unmarshal([]const byte(body), &q); err != nil {
+		return _, err
+	}
+	return inbound(&q, engine.Greedy(), token.Style{}, tags)
+}
+
+func shape(r *const chat.Request) string {
+	s := ""
+	for i := range r.Messages {
+		m := &r.Messages[i]
+		s += "[" + m.Role
+		if m.Thought != "" {
+			s += " think:" + m.Thought
+		}
+		for k := range m.Parts {
+			s += " " + m.Parts[k].Text + string(m.Parts[k].Picture)
+		}
+		for _, c := range m.Calls {
+			s += " " + c.Name + c.Arguments
+		}
+		s += "]"
+	}
+	return s
+}
+
+func TestResponsesInput(t *testing.T) {
+	tags := Vec[tag]{}
+	r, err := readIn(`{"instructions":"I","stream":true,"store":false,"tool_choice":"auto","reasoning":{"effort":"none","summary":"auto"},"max_output_tokens":9,
+		"tools":[{"type":"function","name":"run","strict":false,"parameters":{"type":"object","properties":{}}},{"type":"web_search"},
+			{"type":"namespace","name":"n","tools":[{"type":"function","name":"f"}]},{"type":"custom","name":"patch","format":{"type":"grammar","syntax":"lark","definition":"G"}}],
+		"input":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"D"}]},{"role":"user","content":"U"},
+			{"type":"reasoning","summary":[],"encrypted_content":"`+sealed("T")+`"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"A"}]},
+			{"type":"function_call","call_id":"1","name":"run","arguments":"{\"a\":1}"},{"type":"function_call","call_id":"2","namespace":"n","name":"f","arguments":""},
+			{"type":"function_call_output","call_id":"2","output":"R2"},{"type":"function_call_output","call_id":"1","output":[{"type":"input_text","text":"R1"},{"type":"input_image","image_url":"data:image/png;base64,QUJD"}]},
+			{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"T2"}]},{"type":"custom_tool_call","call_id":"3","name":"patch","input":"x\ny"},
+			{"type":"custom_tool_call_output","call_id":"3","output":"R3"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"B"}]}]}`, &tags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `[system I][system D][user U][assistant think:T A run{"a":1} n.f][tool R1 ABC][tool R2][assistant think:T2 patch{"input": "x\ny"}][tool R3][assistant B]`
+	if s := shape(&r); s != want {
+		t.Error(s)
+	}
+	if len(r.Tools) != 3 || r.Tools[1].Name != "n.f" || !strings.Contains(r.Tools[2].Description, "G") || r.Most != 9 || r.Style.Think != "off" || len(tags) != 3 {
+		t.Error("the tools or options came out wrong")
+	}
+}
+
+func TestResponsesRefuses(t *testing.T) {
+	for _, s := range [...]string{
+		`{}`, `{"input":[]}`, `{"input":""}`, `{"input":"x","previous_response_id":"r"}`, `{"input":"x","conversation":"c"}`, `{"input":"x","background":true}`,
+		`{"input":"x","tool_choice":"required"}`, `{"input":"x","tool_choice":{"type":"function","name":"a"}}`, `{"input":"x","text":{"format":{"type":"json_schema"}}}`,
+		`{"input":"x","tools":[{"type":"file_search"}]}`, `{"input":"x","tools":[{"type":"function","name":""}]}`, `{"input":"x","tools":[{"type":"function","name":"a","parameters":[1]}]}`,
+		`{"input":[{"type":"item_reference","id":"1"}]}`, `{"input":[{"role":"tool","content":"x"}]}`,
+		`{"input":[{"type":"function_call","call_id":"1","name":"a","arguments":"[1"}]}`,
+		`{"input":[{"role":"user","content":[{"type":"input_image","image_url":"https://example.com/a.png"}]}]}`,
+	} {
+		tags := Vec[tag]{}
+		if _, err := readIn(s, &tags); err == nil {
+			t.Errorf("accepted %s", s)
+		}
+	}
+}
+
+func TestResponsesEvents(t *testing.T) {
+	x := teller{head: {ID: "r", Model: "m"}, seal: true, tags: {tag{flat: "n.f", space: "n", name: "f"}, tag{flat: "p", name: "p", custom: true}}}
+	x.hear(&chat.Piece{Thought: "T1"})
+	x.hear(&chat.Piece{Thought: "T2"})
+	x.hear(&chat.Piece{Text: "A"})
+	x.hear(&chat.Piece{})
+	x.hear(&chat.Piece{Call: token.Call{Name: "n.f", Arguments: "{\"a\": 1}"}})
+	x.hear(&chat.Piece{Call: token.Call{Name: "p", Arguments: "{\"input\": \"I\\n\"}"}})
+	x.end(&chat.Result{End: chat.Called, Thoughts: 2})
+	names := ""
+	n := 0
+	last := ""
+	for _, l := range strings.Split(x.out.String(), "\n") {
+		if s, ok := strings.CutPrefix(l, "event: response."); ok {
+			names += s + " "
+			n++
+		}
+		if s, ok := strings.CutPrefix(l, "data: "); ok {
+			if !json.Valid([]const byte(s)) {
+				t.Errorf("not JSON: %s", s)
+			}
+			last = s
+		}
+	}
+	want := "output_item.added content_part.added reasoning_text.delta reasoning_text.delta reasoning_text.done content_part.done output_item.done " +
+		"output_item.added content_part.added output_text.delta in_progress output_text.done content_part.done output_item.done " +
+		"output_item.added function_call_arguments.delta function_call_arguments.done output_item.done " +
+		"output_item.added custom_tool_call_input.delta custom_tool_call_input.done output_item.done completed "
+	if names != want {
+		t.Error(names)
+	}
+	for _, s := range [...]string{`"text":"T1T2"`, `"encrypted_content":"` + sealed("T1T2"), `"namespace":"n","name":"f","arguments":"{\"a\": 1}"`, `"name":"p","input":"I\n"`, `"annotations":[]`, `"status":"completed","model":"m"`, `"reasoning_tokens":2`} {
+		if !strings.Contains(last, s) {
+			t.Errorf("no %s in %s", s, last)
+		}
+	}
+	if x.number != n {
+		t.Error("events are numbered wrong")
+	}
+}

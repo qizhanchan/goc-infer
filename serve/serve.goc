@@ -45,9 +45,9 @@ type Options struct {
 
 // An event is news about a reply.
 type event struct {
-	thought, text string
-	err           string
-	end           ?chat.Result
+	chat.Piece
+	err string
+	end ?chat.Result
 }
 
 // A mailbox takes events from the model's thread to a connection's task.
@@ -57,8 +57,8 @@ type mailbox struct {
 	gone sync.Ref[atomic.Bool] // nobody waits any more
 }
 
-func (b *const mailbox) send(e event) {
-	b.news.With(func(v *Vec[event]) { *v = append(*v, e) })
+func (b *const mailbox) send(e *const event) {
+	b.news.With(func(v *Vec[event]) { *v = append(*v, *e) })
 	b.bell.Fire()
 }
 
@@ -76,15 +76,17 @@ func work(m *chat.Model, j *const job) {
 	if j.out.gone.Get().Load() {
 		return
 	}
-	r, err := m.Reply(&j.r, func(thought string, text string) bool {
-		j.out.send(event{thought: thought, text: text})
+	r, err := m.Reply(&j.r, func(p chat.Piece) bool {
+		j.out.send(&event{Piece: p})
 		return !j.out.gone.Get().Load()
 	})
 	if err != nil {
-		j.out.send(event{err: err.Error()})
+		j.out.send(&event{err: err.Error()})
 		return
 	}
-	j.out.send(event{end: r})
+	o := os.Stderr()
+	fmt.Fprintf(&o, "%d prompt tokens (%d cached) in %.1f s, %d tokens at %.1f t/s, %s\n", r.Prompt, r.Cached, r.PromptSeconds, r.Tokens, per(r.Tokens-1, r.Seconds), string(r.End))
+	j.out.send(&event{end: r})
 }
 
 func loopback(host string) bool {
@@ -168,7 +170,7 @@ func (d *const desk) allowed(w *http.ResponseWriter, r *const http.Request) bool
 	return true
 }
 
-func (d *const desk) reply(id string, talk bool, chunk bool, c *const apiChoice) apiReply {
+func (d *const desk) reply(id string, talk bool, chunk bool, move c apiChoice) apiReply {
 	o := "text_completion"
 	if talk {
 		o = "chat.completion"
@@ -177,29 +179,57 @@ func (d *const desk) reply(id string, talk bool, chunk bool, c *const apiChoice)
 		}
 	}
 	r := apiReply{ID: id, Object: o, Created: time.Now().Unix(), Model: d.opt.Name}
-	r.Choices = append(r.Choices, *c)
+	r.Choices = append(r.Choices, move c)
 	return r
 }
 
-async func (d *const desk) complete(w *http.ResponseWriter, r *http.Request, talk bool) {
+// body gives what was sent, or refuses it.
+func (d *const desk) body(w *http.ResponseWriter, r *http.Request) ?Vec[byte] {
 	if !d.allowed(w, r) {
-		return
+		return nil
 	}
 	if r.Method != "POST" {
 		refuse(w, http.StatusMethodNotAllowed, "use POST")
+		return nil
+	}
+	if r.Body == nil {
+		return Vec[byte]{}
+	}
+	b, err := io.ReadAll(&r.Body)
+	if err != nil {
+		refuse(w, http.StatusBadRequest, err.Error())
+		return nil
+	}
+	return move b
+}
+
+// A ticket is a place in the queue. Dropping it gives the request up.
+type ticket struct {
+	box   mailbox
+	guard waiter
+}
+
+func (d *const desk) submit(w *http.ResponseWriter, move req chat.Request) ?ticket {
+	bell, err := d.rt.NewSignal()
+	if err != nil {
+		refuse(w, http.StatusInternalServerError, err.Error())
+		return nil
+	}
+	box := mailbox{news: sync.NewMutex[Vec[event]](Vec[event]{}), bell: bell, gone: sync.NewRef(atomic.Bool{})}
+	if back := d.jobs.TrySend(job{r: move req, out: box}); back != nil {
+		refuse(w, http.StatusServiceUnavailable, "too many requests are waiting")
+		return nil
+	}
+	return ticket{box: box, guard: waiter{gone: box.gone}}
+}
+
+async func (d *const desk) complete(w *http.ResponseWriter, r *http.Request, talk bool) {
+	body := d.body(w, r)
+	if body == nil {
 		return
 	}
-	body := Vec[byte]{}
-	if r.Body != nil {
-		b, err := io.ReadAll(&r.Body)
-		if err != nil {
-			refuse(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		body = move b
-	}
 	var q apiRequest
-	if err := json.Unmarshal(body, &q); err != nil {
+	if err := json.Unmarshal(body[:], &q); err != nil {
 		refuse(w, http.StatusBadRequest, "the body is not a request: "+err.Error())
 		return
 	}
@@ -208,24 +238,18 @@ async func (d *const desk) complete(w *http.ResponseWriter, r *http.Request, tal
 		refuse(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	bell, err := d.rt.NewSignal()
-	if err != nil {
-		refuse(w, http.StatusInternalServerError, err.Error())
+	at := d.submit(w, move req)
+	if at == nil {
 		return
 	}
-	box := mailbox{news: sync.NewMutex[Vec[event]](Vec[event]{}), bell: bell, gone: sync.NewRef(atomic.Bool{})}
-	guard := waiter{gone: box.gone}
-	_ = &guard
-	if back := d.jobs.TrySend(job{r: move req, out: box}); back != nil {
-		refuse(w, http.StatusServiceUnavailable, "too many requests are waiting")
-		return
-	}
+	box := &at.box
 	id := "cmpl-" + rand.Text()
 	if talk {
 		id = "chat" + id
 	}
 	started := false
 	thought, text := "", ""
+	calls := Vec[apiCall]{}
 	for {
 		await box.bell.Wait(d.rt)
 		es := Vec[event]{}
@@ -247,7 +271,7 @@ async func (d *const desk) complete(w *http.ResponseWriter, r *http.Request, tal
 				w.Header().Set("Cache-Control", "no-cache")
 				if talk {
 					c := apiChoice{Delta: apiDelta{Role: "assistant"}}
-					x := d.reply(id, talk, true, &c)
+					x := d.reply(id, talk, true, move c)
 					push(w, &x)
 				}
 			}
@@ -260,11 +284,17 @@ async func (d *const desk) complete(w *http.ResponseWriter, r *http.Request, tal
 						if thought != "" {
 							m.Reasoning = thought
 						}
-						c.Message = m
+						if len(calls) > 0 {
+							m.ToolCalls = mem.Take(&calls)
+							if text == "" {
+								m.Content = nil
+							}
+						}
+						c.Message = move m
 					} else {
 						c.Text = text
 					}
-					x := d.reply(id, talk, false, &c)
+					x := d.reply(id, talk, false, move c)
 					x.Usage, x.Timings = usage(&end), timings(&end)
 					answer(w, http.StatusOK, &x)
 					return
@@ -275,11 +305,11 @@ async func (d *const desk) complete(w *http.ResponseWriter, r *http.Request, tal
 				} else {
 					c.Text = ""
 				}
-				x := d.reply(id, talk, true, &c)
+				x := d.reply(id, talk, true, move c)
 				x.Timings = timings(&end)
 				push(w, &x)
 				if q.Options?.Usage ?? false {
-					y := d.reply(id, talk, true, &c)
+					y := d.reply(id, talk, true, apiChoice{})
 					y.Choices.Clear()
 					y.Usage = usage(&end)
 					push(w, &y)
@@ -288,25 +318,37 @@ async func (d *const desk) complete(w *http.ResponseWriter, r *http.Request, tal
 				w.Write([]const byte(""))
 				return
 			}
+			if c := e.Call; c != nil {
+				calls = append(calls, apiCall{ID: "call_" + rand.Text(), Type: "function", Function: {Name: c.Name, Arguments: c.Arguments}})
+			}
 			if !q.Stream {
-				thought += e.thought
-				text += e.text
+				thought += e.Thought
+				text += e.Text
+				continue
+			}
+			if e.Thought == "" && e.Text == "" && e.Call == nil {
+				w.Write([]const byte(": a tool call is on its way\n\n")) // so that nobody gives up
 				continue
 			}
 			c := apiChoice{}
 			if talk {
 				var m apiDelta
-				if e.thought != "" {
-					m.Reasoning = e.thought
+				if e.Thought != "" {
+					m.Reasoning = e.Thought
 				}
-				if e.text != "" {
-					m.Content = e.text
+				if e.Text != "" {
+					m.Content = e.Text
 				}
-				c.Delta = m
+				if e.Call != nil {
+					x := calls[len(calls)-1]
+					x.Index = len(calls) - 1
+					m.ToolCalls = Vec[apiCall]{x}
+				}
+				c.Delta = move m
 			} else {
-				c.Text = e.text
+				c.Text = e.Text
 			}
-			x := d.reply(id, talk, true, &c)
+			x := d.reply(id, talk, true, move c)
 			push(w, &x)
 		}
 		if q.Stream {
@@ -350,9 +392,10 @@ func listen(addr netip.AddrPort, opt Options, jobs queue.Queue[job]) error {
 	fmt.Fprintf(&w, "listening on http://%s/v1\n", ln.Addr().String())
 	k := desk{opt: opt, local: addr.Addr().IsLoopback(), jobs: jobs, rt: rt}
 	mux := http.NewServeMux()
-	a, b, c := k, k, k
+	a, b, c, e := k, k, k, k
 	mux.HandleFunc("/v1/chat/completions", move async func(w *http.ResponseWriter, r *http.Request) { await a.complete(w, r, true) })
 	mux.HandleFunc("/v1/completions", move async func(w *http.ResponseWriter, r *http.Request) { await b.complete(w, r, false) })
+	mux.HandleFunc("/v1/responses", move async func(w *http.ResponseWriter, r *http.Request) { await e.respond(w, r) })
 	mux.HandleFunc("GET /v1/models", move async func(w *http.ResponseWriter, r *http.Request) { c.models(w, r) })
 	mux.HandleFunc("GET /health", async func(w *http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

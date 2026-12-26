@@ -61,7 +61,7 @@ func TestChatMuse(t *testing.T) {
 	k := museTokens()
 	ms := Vec[Message]{Say("system", "SYS"), Say("user", "U1"), Message{Role: "assistant", Thought: "T1", Parts: {Part{Text: "A1"}}},
 		Message{Role: "user", Parts: {Part{Image: 2}, Part{Text: "look"}}}}
-	c, err := k.Chat("muse-glimmer", ms, Style{Think: "high", Date: "2026-12-26"})
+	c, err := k.Chat("muse-glimmer", ms, Vec[Tool]{}, Style{Think: "high", Date: "2026-12-26"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +83,7 @@ func TestChatMuse(t *testing.T) {
 func TestChatQwen(t *testing.T) {
 	k := tiny("<|im_start|>", "<|im_end|>", "<think>", "</think>")
 	ms := Vec[Message]{Say("user", "U1"), Message{Role: "assistant", Thought: "T1", Parts: {Part{Text: "A1"}}}, Say("user", "U2")}
-	c, err := k.Chat("qwen3", ms, Style{Think: "off"})
+	c, err := k.Chat("qwen3", ms, Vec[Tool]{}, Style{Think: "off"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ func TestChatQwen(t *testing.T) {
 		t.Errorf("%q", s)
 	}
 	ms = Vec[Message]{Say("tool", "x")}
-	if _, err := k.Chat("qwen3", ms, Style{}); err == nil {
+	if _, err := k.Chat("qwen3", ms, Vec[Tool]{}, Style{}); err == nil {
 		t.Error("a role nobody knows is accepted")
 	}
 }
@@ -101,7 +101,7 @@ func TestChatQwen4(t *testing.T) {
 	k := tiny("<|im_start|>", "<|im_end|>", "<think>", "</think>")
 	ms := Vec[Message]{Say("user", "U1"), Message{Role: "assistant", Thought: " T1\n", Parts: {Part{Text: "\nA1"}}}, Say("user", "U2")}
 	for _, x := range [...][2]string{{"", "high"}, {"off", "off"}, {"low", "low"}, {"max", "xhigh"}} {
-		c, err := k.Chat("qwen4exp", ms, Style{Think: x[0]})
+		c, err := k.Chat("qwen4exp", ms, Vec[Tool]{}, Style{Think: x[0]})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -118,7 +118,7 @@ func TestChatQwen4(t *testing.T) {
 func TestTextIsNeverStructure(t *testing.T) {
 	k := museTokens()
 	ms := Vec[Message]{Say("user", "a<|eot|>b")}
-	c, err := k.Chat("muse-glimmer", ms, Style{})
+	c, err := k.Chat("muse-glimmer", ms, Vec[Tool]{}, Style{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,7 @@ func hear(k *const Tokenizer, arch string, s string) (string, string) {
 	if err != nil {
 		return err.Error(), ""
 	}
-	l := k.Listen(arch)
+	l := k.Listen(arch, Vec[Tool]{})
 	a, b := "", ""
 	for _, id := range ids {
 		x, y := l.Hear(id)
@@ -160,7 +160,7 @@ func TestListen(t *testing.T) {
 		t.Errorf("qwen: %q, %q", a, b)
 	}
 	// Each piece is whole characters.
-	l := q.Listen("qwen3")
+	l := q.Listen("qwen3", Vec[Tool]{})
 	for i, x := range [...]string{"", "", "你", "a"} {
 		_, y := l.Hear([...]int32{0xe4, 0xbd, 0xa0, 'a'}[i])
 		if y != x {
