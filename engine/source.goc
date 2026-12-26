@@ -12,7 +12,9 @@ import (
 // A source is a model file on the GPU and the kernels made for it.
 type source struct {
 	file    gguf.File
-	w       metal.Buffer
+	path    string
+	w       metal.Buffer // the whole file, or nothing
+	regions Vec[region]  // the parts in memory, if not all
 	lib     metal.Library
 	kernels map[string]metal.Kernel
 }
@@ -22,11 +24,7 @@ func open(path string, lib metal.Library) (source, error) {
 	if err != nil {
 		return _, err
 	}
-	w, err := unsafe(metal.Wrap(f.Addr(), f.Mapped()))
-	if err != nil {
-		return _, err
-	}
-	return source{file: move f, w: w, lib: lib}, nil
+	return source{file: move f, path: path, lib: lib}, nil
 }
 
 func rowsOf(i int) int { return 16 << uint(i) }
@@ -35,6 +33,10 @@ func rowsOf(i int) int { return 16 << uint(i) }
 type mat struct {
 	at   metal.Slot
 	mv   metal.Kernel
+	mvt  metal.Kernel // for few rows of a matrix with short rows
+	mvn  [5]metal.Kernel // for few rows
+	each [5]int          // how many rows of the matrix a simdgroup of mvn takes
+	mm8  metal.Kernel
 	mm   [4]metal.Kernel // for up to 16, 32, 64 and more rows
 	cols int
 	rows int
@@ -86,16 +88,44 @@ func (s *source) mat(name string, cols int, rows int) (mat, error) {
 	if cols%256 != 0 || rows < 8 {
 		return _, fmt.Errorf("engine: tensor %s: %d×%d is not supported", name, cols, rows)
 	}
-	m := mat{at: s.w.At(t.Off), cols: cols, rows: rows}
-	if m.scale, err = s.scale(name); err != nil {
-		return _, err
-	}
-	m.mv, err = s.kernel("mv_"+t.Type.String(), int32(cols), int32(rows))
+	m, err := s.matAt(s.at(t.Off), t.Type, cols, rows)
 	if err != nil {
 		return _, err
 	}
+	m.scale, err = s.scale(name)
+	return m, err
+}
+
+// matAt is mat for weights at any place. If cols is a multiple of 64 only, it
+// is for more than smallRows rows.
+func (s *source) matAt(at metal.Slot, t gguf.Type, cols int, rows int) (mat, error) {
+	m := mat{at: at, cols: cols, rows: rows, scale: 1}
+	var err error
+	m.mv, err = s.kernel("mv_"+t.String(), int32(cols), int32(rows))
+	if err != nil {
+		return _, err
+	}
+	if m.mvt, err = s.kernel("mvt_"+t.String(), int32(cols), int32(rows)); err != nil {
+		return _, err
+	}
+	for i, n := range [...]int{2, 3, 4, 6, 8} {
+		kind := "mv"
+		m.each[i] = 4
+		if (t == gguf.Q4_K && (n != 3 || rows < 4096)) || t == gguf.Q6_K || t == gguf.BF16 {
+			// Measured to be faster for these.
+			kind = "mw"
+			m.each[i] = 2
+		}
+		m.mvn[i], err = s.kernel(fmt.Sprintf("%s%d_%s", kind, n, t.String()), int32(cols), int32(rows))
+		if err != nil {
+			return _, err
+		}
+	}
+	if m.mm8, err = s.kernel("mj8_"+t.String(), int32(cols), int32(rows)); err != nil {
+		return _, err
+	}
 	for i := range m.mm {
-		m.mm[i], err = s.kernel(fmt.Sprintf("mm%d_%s", rowsOf(i), t.Type.String()), int32(cols), int32(rows))
+		m.mm[i], err = s.kernel(fmt.Sprintf("%s%d_%s", [...]string{"mj", "mj", "mj", "mh"}[i], rowsOf(i), t.String()), int32(cols), int32(rows))
 		if err != nil {
 			return _, err
 		}
@@ -111,7 +141,7 @@ func (s *const source) vec(name string, n int) (metal.Slot, error) {
 	if t.Type != gguf.F32 {
 		return _, fmt.Errorf("engine: tensor %s is %s, not f32", name, t.Type.String())
 	}
-	return s.w.At(t.Off), nil
+	return s.at(t.Off), nil
 }
 
 func freqs(base float64, d int) (metal.Buffer, error) {

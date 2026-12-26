@@ -85,6 +85,13 @@ func (w *Writer) I32s(k string, v []const int32) {
 	}
 }
 
+func (w *Writer) F32s(k string, v []const float32) {
+	w.list(k, 6, len(v))
+	for _, x := range v {
+		num(&w.kv, uint64(math.Float32bits(x)), 4)
+	}
+}
+
 func (w *Writer) Bools(k string, v []const bool) {
 	w.list(k, 7, len(v))
 	for _, x := range v {
@@ -143,8 +150,11 @@ func (w *Writer) Data(name string, b []const byte) error {
 	if w.out == nil {
 		return errors.New("gguf: Data before Create")
 	}
-	if _, err := w.out.Write(b); err != nil {
-		return err
+	// macOS refuses writes of 2 GiB and more.
+	for i := 0; i < len(b); i += 1 << 30 {
+		if _, err := w.out.Write(b[i:min(len(b), i+1<<30)]); err != nil {
+			return err
+		}
 	}
 	var zero [align]byte
 	if _, err := w.out.Write(zero[:pad(len(b))-len(b)]); err != nil {

@@ -1,0 +1,1449 @@
+package engine
+
+import (
+	"cell"
+	"cmp"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"thread"
+
+	"github.com/qizhanchan/goc-infer/gguf"
+	"github.com/qizhanchan/goc-infer/metal"
+)
+
+// Qwen 4 differs from the other models in all but its experts:
+//
+//   - the residual has several streams, which a mixer folds into the input of
+//     each block (hyper-connections);
+//   - three of four layers have a linear attention, whose memory is a state of
+//     fixed size instead of keys and values (gated delta net);
+//   - the other layers look only at the blocks of 4 tokens that an index of
+//     small keys finds best;
+//   - one layer adds what a table of 14 GB knows about the last 2 and 3 tokens.
+//     A token needs 16 rows of 88 bytes of it, so it stays on the SSD.
+//
+// A state cannot go back to an earlier token, so copies of it are kept.
+
+const (
+	gdnHead  = 128 // size of a head of the linear attention
+	gdnConv  = 4
+	block    = 4  // tokens of a block of the index
+	idxHead  = 128
+	ropeDims = 64
+	// A conversation usually goes on from a little before the end of the last
+	// prompt: the tokens that ask for the reply change afterwards.
+	tailTokens = 8
+	copies     = 3
+)
+
+type mixer struct {
+	gamma    metal.Slot
+	down, up mat
+}
+
+type layer4 struct {
+	pre, mid mixer
+	full     bool
+
+	// linear attention
+	qkvz, ba         mat
+	conv, dt, la, on metal.Slot
+	state, hist      metal.Slot
+
+	// attention to blocks
+	q, k, v, iq, ik          mat
+	qNorm, kNorm, iqn, ikn   metal.Slot
+	kc, vc, raw, keys        metal.Slot
+
+	o    mat
+	gate metal.Slot // of the expert all tokens use
+
+	// What a step that checks guesses leaves for keep, see hold.
+	hu, hcv, hba metal.Slot
+}
+
+// A guesser is a block after the last layer that guesses the token after the
+// next one, from the residual of a token and the token after it.
+type guesser struct {
+	l            layer4
+	x            layer
+	join         mat
+	en, hn       metal.Slot
+	head         mixer
+	kE, kH, kSure metal.Kernel
+	kPair        [2]metal.Kernel
+	// h has residuals of the large model. Row 0 is of the token before the
+	// next one to go through the guesser, the others are of those after it.
+	h, hs, e, en1, in, r metal.Buffer
+	tok, p               metal.Buffer
+}
+
+const hold = 8 // rows a step that checks guesses may have
+
+// A ngrams is the table of what is known about runs of tokens.
+type ngrams struct {
+	layer             int
+	size, heads, dim  int // tokens of the longest run, rows for each length, width of a row
+	eos               int32
+	mult, from, count Vec[uint64]
+	at, row           int // in the file
+	ty                gguf.Type
+
+	key, value     mat
+	wk, wq, wo, wc metal.Slot
+	hist           metal.Slot
+	histRows       int
+	rows, k, v, o  metal.Buffer
+}
+
+type copied struct {
+	at  int // tokens
+	buf metal.Buffer
+}
+
+type qwen4 struct {
+	layers  Vec[layer4]
+	streams int
+	low     int
+	qh, vh  int // heads of the linear attention
+	idxN    int // heads of the index
+	picks   int // blocks a token sees
+	head    mixer
+	ng      ?Box[ngrams]
+
+	kInit, kSplit, kSplitHead metal.Kernel
+	kNorm, kAddNorm, kMix [2]metal.Kernel // for few rows, for many
+	kConv, kShift, kGdn, kGdnOut                     metal.Kernel
+	kQ, kK, kIq, kKeep, kBlock, kFit, kPick          metal.Kernel
+	kLook, kLookm, kShare, kRecall, kRecallConv      metal.Kernel
+
+	x, xn, gate, li, lo, w, u, ba, cv, a metal.Buffer
+	k, v, iq, fit, bits, z, half         metal.Buffer
+	freq                                 metal.Buffer
+	state                                metal.Buffer
+	where                                metal.Buffer // the 3 positions of each token
+	kGdnTry, kGdnKeep                    metal.Kernel
+	g                                    ?Box[guesser]
+	saved                                Vec[copied]
+	next                                 int           // the copy to replace
+	at                                   cell.Var[int] // tokens the state has seen
+}
+
+// unused says that a tensor is not needed on the GPU.
+func (e *const Engine) unused(name string) bool {
+	return e.Cfg.Arch == "qwen4exp" && (strings.HasPrefix(name, "per_layer_token_embd.") || (!e.guesses() && layerOf(name) >= e.Cfg.Layers))
+}
+
+// guesses says whether to load the block that guesses ahead.
+func (e *const Engine) guesses() bool {
+	return !e.Opt.Plain && !e.Opt.AllLogits && e.src.file.Int(e.Cfg.Arch+".nextn_predict_layers", 0) == 1
+}
+
+// placeQwen4 maps the file, without the parts that would only take room.
+func (e *Engine) placeQwen4(budget int) error {
+	size := 0
+	type piece struct {
+		lo, hi int
+		used   bool
+	}
+	ps := Vec[piece]{}
+	for name, t := range e.src.file.Tensors {
+		used := !e.unused(name)
+		if used {
+			size += t.Bytes
+		}
+		ps = append(ps, piece{lo: t.Off, hi: t.Off + t.Bytes, used: used})
+	}
+	if budget > 0 && size > budget {
+		return e.placeExperts(budget)
+	}
+	slices.SortFunc(ps[:], func(a, b piece) int { return cmp.Compare(a.lo, b.lo) })
+	// Runs of used tensors with nothing unused in between, and none larger
+	// than a buffer can be.
+	most := min(metal.MaxBuffer()/2, 8<<30)
+	for i := 0; i < len(ps); {
+		r := ps[i]
+		i++
+		if !r.used {
+			continue
+		}
+		for i < len(ps) && ps[i].used && ps[i].hi-r.lo <= most {
+			r.hi = ps[i].hi
+			i++
+		}
+		from := r.lo / pageSize * pageSize
+		b, err := unsafe(metal.Wrap(e.src.file.Addr()+uintptr(from), min(alignUp(r.hi), e.src.file.Mapped())-from))
+		if err != nil {
+			return err
+		}
+		e.src.regions = append(e.src.regions, region{lo: r.lo, hi: r.hi, from: from, buf: b})
+	}
+	return nil
+}
+
+func (e *Engine) mixer(gamma string, down string, up string, streams int, low int, rows int) (mixer, error) {
+	m := mixer{}
+	var err error
+	d := e.Cfg.Dim * streams
+	if m.gamma, err = e.src.vec(gamma+".weight", d); err != nil {
+		return _, err
+	}
+	if m.down, err = e.src.mat(down+".weight", d, rows); err != nil {
+		return _, err
+	}
+	m.down.scale /= float32(streams)
+	if m.up, err = e.src.mat(up+".weight", low, d); err != nil {
+		return _, err
+	}
+	return m, nil
+}
+
+func (s *const source) raw(name string, cols int, rows int, ty gguf.Type) (metal.Slot, error) {
+	t, err := s.weight(name, cols, rows)
+	if err != nil {
+		return _, err
+	}
+	if t.Type != ty {
+		return _, fmt.Errorf("engine: tensor %s is %s, not %s", name, t.Type.String(), ty.String())
+	}
+	return s.at(t.Off), nil
+}
+
+func (e *Engine) setupQwen4() error {
+	c := e.Cfg
+	f := &e.src.file
+	num := func(k string) int { return f.Int(c.Arch+"."+k, 0) }
+	q := qwen4{streams: num("hyper_connection.count"), low: num("hyper_connection.low_rank"),
+		qh: num("ssm.group_count"), vh: num("ssm.time_step_rank"), idxN: num("attention.indexer.head_count"),
+		picks: num("attention.indexer.top_k") / block, at: cell.NewVar[int](0)}
+	if q.streams%4 != 0 || q.streams < 4 || q.streams > 16 || q.low < 256 || q.qh < 1 || q.vh%max(1, q.qh) != 0 || q.idxN < 1 || q.idxN > 32 || q.picks < 1 ||
+		num("ssm.state_size") != gdnHead || num("ssm.conv_kernel") != gdnConv || num("attention.indexer.key_length") != idxHead ||
+		num("rope.dimension_count") != ropeDims || c.HeadDim != 256 || c.Heads%c.KVHeads != 0 {
+		return errors.New("engine: a Qwen 4 of this shape is not supported")
+	}
+	var kinds, ratios Vec[float64]
+	if v := &f.Meta[c.Arch+".attention.recurrent_layers"]; v != nil {
+		kinds = slices.Clone(v.Nums)
+	}
+	if v := &f.Meta[c.Arch+".attention.compress_ratios"]; v != nil {
+		ratios = slices.Clone(v.Nums)
+	}
+	if len(kinds) < c.Layers || len(ratios) < c.Layers || kinds[c.Layers-1] != 0 {
+		return errors.New("engine: the layers of this Qwen 4 are not supported")
+	}
+	var err error
+	D, S := c.Dim, q.streams
+	cv := (2*q.qh + q.vh) * gdnHead // numbers of q, k and v
+	us := cv + q.vh*gdnHead         // and z
+	i32 := func(x int) int32 { return int32(x) }
+	for _, k := range [...]struct {
+		k *metal.Kernel
+		n string
+		c [4]int
+	}{
+		{&q.kInit, "hcinit", {0, 0, 0, 0}},
+		{&q.kNorm[0], "hcnorm", {D, S, 0, 0}},
+		{&q.kNorm[1], "hcnorm", {D, S, 0, 1}},
+		{&q.kAddNorm[0], "hcnorm", {D, S, 1, 0}},
+		{&q.kAddNorm[1], "hcnorm", {D, S, 1, 1}},
+		{&q.kSplit, "hcsplit", {q.low, S, 0, 0}},
+		{&q.kSplitHead, "hcsplit", {q.low, 0, 0, 0}},
+		{&q.kMix[0], "hcmix", {D, S, 0, 0}},
+		{&q.kMix[1], "hcmix", {D, S, 0, 1}},
+		{&q.kConv, "gdnconv", {q.qh, q.vh, 0, 0}},
+		{&q.kShift, "shift", {0, 0, 0, 0}},
+		{&q.kGdn, "gdn", {q.qh, q.vh, 0, 0}},
+		{&q.kGdnTry, "gdn", {q.qh, q.vh, 1, 0}},
+		{&q.kGdnKeep, "gdn", {q.qh, q.vh, 2, 0}},
+		{&q.kGdnOut, "gdnout", {q.qh, q.vh, 0, 0}},
+		{&q.kQ, "turn", {c.HeadDim, c.Heads, 2 * c.HeadDim, 0}},
+		{&q.kK, "turn", {c.HeadDim, c.KVHeads, c.HeadDim, 1}},
+		{&q.kIq, "turn", {idxHead, q.idxN, idxHead, 0}},
+		{&q.kKeep, "keep", {c.HeadDim, c.KVHeads, 0, 0}},
+		{&q.kBlock, "blockkey", {0, 0, 0, 0}},
+		{&q.kFit, "blockfit", {0, q.idxN, 0, 0}},
+		{&q.kPick, "blockpick", {0, 0, q.picks, 0}},
+		{&q.kLook, "look", {c.HeadDim, c.Heads, c.KVHeads, 0}},
+		{&q.kLookm, "lookm", {c.HeadDim, c.Heads, c.KVHeads, 0}},
+		{&q.kShare, "share", {D, 0, 0, 0}},
+		{&q.kRecall, "recall", {D, S, 0, 0}},
+	} {
+		if *k.k, err = e.src.kernel(k.n, i32(k.c[0]), i32(k.c[1]), i32(k.c[2]), i32(k.c[3])); err != nil {
+			return err
+		}
+	}
+	if e.kAct, err = e.src.kernel("swiglu"); err != nil {
+		return err
+	}
+	if q.freq, err = freqs(c.RopeBase, ropeDims); err != nil {
+		return err
+	}
+	if q.head, err = e.mixer("output_hc_norm", "output_hc_down", "output_hc_up", S, q.low, q.low); err != nil {
+		return err
+	}
+	if err := e.setupMoE(); err != nil {
+		return err
+	}
+	if q.ng, err = e.ngrams(&q); err != nil {
+		return err
+	}
+
+	if q.ng != nil {
+		if q.kRecallConv, err = e.src.kernel("recallconv", 0, i32(q.ng.size)); err != nil {
+			return err
+		}
+	}
+
+	// The states, in one buffer so that a copy is one copy.
+	stateSize, histSize := q.vh*gdnHead*gdnHead*4, (gdnConv-1)*cv*4
+	linear := 0
+	for i := range c.Layers {
+		if kinds[i] != 0 {
+			linear++
+		}
+	}
+	ngHist := 0
+	if q.ng != nil {
+		ngHist = q.ng.histRows * D * S * 4
+	}
+	if q.state, err = metal.NewBuffer(linear*(stateSize+histSize) + max(16, ngHist)); err != nil {
+		return err
+	}
+	ctx := e.Opt.Context
+	kv, raw, keys := ctx*c.KVHeads*c.HeadDim*2, ctx*idxHead*4, ctx/block*idxHead*4
+	total := c.Layers
+	if e.guesses() {
+		total++
+	}
+	cache, err := metal.NewBuffer((total - linear) * (2*kv + raw + keys))
+	if err != nil {
+		return err
+	}
+	var held metal.Buffer
+	perHeld := hold * (us + cv + 2*q.vh) * 4
+	if e.guesses() {
+		if held, err = metal.NewBuffer(linear * perHeld); err != nil {
+			return err
+		}
+	}
+	nl, nf := 0, 0
+	for i := range total {
+		n := func(s string) string { return fmt.Sprintf("blk.%d.%s", i, s) }
+		l := layer4{full: i >= c.Layers || kinds[i] == 0}
+		if l.pre, err = e.mixer(n("hc_attn_norm"), n("hc_attn_down_inject"), n("hc_attn_up"), S, q.low, q.low+S); err != nil {
+			return err
+		}
+		if l.mid, err = e.mixer(n("hc_ffn_norm"), n("hc_ffn_down_inject"), n("hc_ffn_up"), S, q.low, q.low+S); err != nil {
+			return err
+		}
+		if l.full {
+			if i >= len(ratios) || int(ratios[i]) != block {
+				return fmt.Errorf("engine: layer %d has blocks of %d tokens, which is not supported", i, int(ratios[i]))
+			}
+			qd, kd := c.Heads*c.HeadDim, c.KVHeads*c.HeadDim
+			for _, m := range [...]struct {
+				m          *mat
+				n          string
+				cols, rows int
+			}{
+				{&l.q, "attn_q", D, 2 * qd}, {&l.k, "attn_k", D, kd}, {&l.v, "attn_v", D, kd}, {&l.o, "attn_output", qd, D},
+				{&l.iq, "indexer.q_proj", D, q.idxN * idxHead}, {&l.ik, "indexer.k_proj", D, idxHead},
+			} {
+				if *m.m, err = e.src.mat(n(m.n)+".weight", m.cols, m.rows); err != nil {
+					return err
+				}
+			}
+			for _, v := range [...]struct {
+				v *metal.Slot
+				n string
+				d int
+			}{{&l.qNorm, "attn_q_norm", c.HeadDim}, {&l.kNorm, "attn_k_norm", c.HeadDim}, {&l.iqn, "indexer.q_norm", idxHead}, {&l.ikn, "indexer.k_norm", idxHead}} {
+				if *v.v, err = e.src.vec(n(v.n)+".weight", v.d); err != nil {
+					return err
+				}
+			}
+			at := nf * (2*kv + raw + keys)
+			l.kc, l.vc, l.raw, l.keys = cache.At(at), cache.At(at+kv), cache.At(at+2*kv), cache.At(at+2*kv+raw)
+			nf++
+		} else {
+			if l.qkvz, err = e.src.mat(n("attn_qkv_gate.weight"), D, us); err != nil {
+				return err
+			}
+			if l.ba, err = e.src.mat(n("ssm_beta_alpha.weight"), D, 2*q.vh); err != nil {
+				return err
+			}
+			if l.o, err = e.src.mat(n("ssm_out.weight"), q.vh*gdnHead, D); err != nil {
+				return err
+			}
+			if l.conv, err = e.src.raw(n("ssm_conv1d.weight"), gdnConv, cv, gguf.F32); err != nil {
+				return err
+			}
+			if l.dt, err = e.src.vec(n("ssm_dt.bias"), q.vh); err != nil {
+				return err
+			}
+			if l.la, err = e.src.vec(n("ssm_a"), q.vh); err != nil {
+				return err
+			}
+			if l.on, err = e.src.vec(n("ssm_norm.weight"), gdnHead); err != nil {
+				return err
+			}
+			at := nl * (stateSize + histSize)
+			l.state, l.hist = q.state.At(at), q.state.At(at+stateSize)
+			if held.Len() > 0 {
+				l.hu, l.hcv, l.hba = held.At(nl*perHeld), held.At(nl*perHeld+hold*us*4), held.At(nl*perHeld+hold*(us+cv)*4)
+			}
+			nl++
+		}
+		if l.gate, err = e.src.vec(n("ffn_gate_inp_shexp.weight"), D); err != nil {
+			return err
+		}
+		// The experts are where the other models have them.
+		m := layer{}
+		if m.router, err = e.src.mat(n("ffn_gate_inp.weight"), D, c.Experts); err != nil {
+			return err
+		}
+		if m.exp[gateX], err = e.expert(i, gateX, n("ffn_gate_exps.weight"), D, c.FFExp); err != nil {
+			return err
+		}
+		if m.exp[upX], err = e.expert(i, upX, n("ffn_up_exps.weight"), D, c.FFExp); err != nil {
+			return err
+		}
+		if m.exp[downX], err = e.expert(i, downX, n("ffn_down_exps.weight"), c.FFExp, D); err != nil {
+			return err
+		}
+		if m.ffGate, err = e.src.mat(n("ffn_gate_shexp.weight"), D, c.FF); err != nil {
+			return err
+		}
+		if m.ffUp, err = e.src.mat(n("ffn_up_shexp.weight"), D, c.FF); err != nil {
+			return err
+		}
+		if m.ffDown, err = e.src.mat(n("ffn_down_shexp.weight"), c.FF, D); err != nil {
+			return err
+		}
+		if i == c.Layers {
+			if q.g, err = e.guesser(&q, &l, &m); err != nil {
+				return err
+			}
+			break
+		}
+		e.layers = append(e.layers, m)
+		q.layers = append(q.layers, l)
+	}
+	if q.ng != nil {
+		q.ng.hist = q.state.At(linear * (stateSize + histSize))
+	}
+	all := Vec[metal.Buffer]{e.best, e.logits, e.toks, q.freq, q.state, cache}
+	b := e.Opt.Batch * 4
+	for _, r := range [...]struct {
+		b *metal.Buffer
+		n int
+	}{
+		{&e.h, b * D}, {&e.y, b * D}, {&e.g, b * c.FF}, {&e.u, b * c.FF}, {&e.half, b / 2 * max(2*D*S, c.Heads*c.HeadDim)},
+		{&q.x, b * D * S}, {&q.xn, b * D * S}, {&q.gate, b * D * S}, {&q.li, b * (q.low + S)}, {&q.lo, b * q.low}, {&q.w, b * S},
+		{&q.u, b * max(us, 2*c.Heads*c.HeadDim)}, {&q.ba, b * 2 * q.vh}, {&q.cv, b * cv}, {&q.a, b * max(q.vh*gdnHead, c.Heads*c.HeadDim)},
+		{&q.k, b * c.KVHeads * c.HeadDim}, {&q.v, b * c.KVHeads * c.HeadDim}, {&q.iq, b * q.idxN * idxHead},
+		{&q.where, (ctx + hold) * 12},
+		{&q.fit, b * alignTo(ctx/block, 32)}, {&q.bits, b * ceil(ctx/block, 32)}, {&q.z, b * D},
+	} {
+		if *r.b, err = metal.NewBuffer(r.n); err != nil {
+			return err
+		}
+		all = append(all, *r.b)
+	}
+	for _, r := range e.src.regions {
+		all = append(all, r.buf)
+	}
+	if e.staged.Len() > 0 {
+		all = append(all, e.staged, e.iota)
+	}
+	if e.pool != nil {
+		all = append(all, e.pool.buf)
+	}
+	if q.ng != nil {
+		all = append(all, q.ng.rows, q.ng.k, q.ng.v, q.ng.o)
+	}
+	if held.Len() > 0 {
+		all = append(all, held)
+	}
+	if q.g != nil {
+		g := &q.g
+		for _, r := range [...]struct {
+			b *metal.Buffer
+			n int
+		}{{&g.h, b*D*S + D*S*4}, {&g.e, b * D}, {&g.en1, b * D}, {&g.hs, b * D * S}, {&g.in, b * 2 * D * S}, {&g.r, b * D * S}, {&g.tok, 16}, {&g.p, 16}} {
+			if *r.b, err = metal.NewBuffer(r.n); err != nil {
+				return err
+			}
+			all = append(all, *r.b)
+		}
+		if g.kSure, err = e.src.kernel("surest"); err != nil {
+			return err
+		}
+	}
+	metal.Resident(all)
+	e.q4 = Box(move q)
+	e.positions(Vec[Image]{})
+	return nil
+}
+
+func (e *Engine) guesser(q *const qwen4, l *const layer4, x *const layer) (?Box[guesser], error) {
+	g := guesser{l: *l, x: *x}
+	D, S, i := e.Cfg.Dim, q.streams, e.Cfg.Layers
+	n := func(s string) string { return fmt.Sprintf("blk.%d.nextn.%s", i, s) }
+	var err error
+	if g.join, err = e.src.mat(n("eh_proj.weight"), 2*D, D); err != nil {
+		return nil, err
+	}
+	if g.en, err = e.src.vec(n("enorm.weight"), D); err != nil {
+		return nil, err
+	}
+	if g.hn, err = e.src.vec(n("hnorm.weight"), D*S); err != nil {
+		return nil, err
+	}
+	if g.head, err = e.mixer(n("hc_head_norm"), n("hc_head_down"), n("hc_head_up"), S, q.low, q.low); err != nil {
+		return nil, err
+	}
+	if g.kE, err = e.src.kernel("norm", int32(D), 0); err != nil {
+		return nil, err
+	}
+	if g.kH, err = e.src.kernel("norm", int32(D*S), 0); err != nil {
+		return nil, err
+	}
+	for k := range 2 {
+		if g.kPair[k], err = e.src.kernel("pairup", int32(D), int32(S), int32(k)); err != nil {
+			return nil, err
+		}
+	}
+	return Box(g), nil
+}
+
+// positions says where each token is: one after another, but the tokens of a
+// picture are all at the same time and differ in row and column.
+func (e *const Engine) positions(images []const Image) {
+	if e.q4 == nil {
+		return
+	}
+	p := unsafe.FromAddr[int32](e.q4.where.Addr())
+	end := e.Opt.Context + hold
+	put := func(at int, t int, y int, x int) {
+		if at < end {
+			unsafe(p.Add(3 * at).Store(int32(t)))
+			unsafe(p.Add(3*at + 1).Store(int32(y)))
+			unsafe(p.Add(3*at + 2).Store(int32(x)))
+		}
+	}
+	at, next := 0, 0
+	for i := range images {
+		m := &images[i]
+		for ; at < m.At && at < end; at++ {
+			put(at, next, next, next)
+			next++
+		}
+		w := max(1, m.Wide)
+		for k := range m.N {
+			put(at+k, next, next+k/w, next+k%w)
+		}
+		at += m.N
+		next += max(w, m.N/w)
+	}
+	for ; at < end; at++ {
+		put(at, next, next, next)
+		next++
+	}
+}
+
+func (e *Engine) ngrams(q *const qwen4) (?Box[ngrams], error) {
+	f := &e.src.file
+	a := e.Cfg.Arch + "."
+	where := Vec[float64]{}
+	if v := &f.Meta[a+"ple.layers"]; v != nil {
+		where = slices.Clone(v.Nums)
+	}
+	if len(where) == 0 {
+		return nil, nil
+	}
+	g := ngrams{layer: int(where[0]), size: f.Int(a+"ple.ngram_size", 0), heads: f.Int(a+"ple.heads_per_ngram", 0),
+		dim: f.Int(a+"embedding_length_per_layer_input", 0), eos: int32(f.Int(a+"ple.eos_token_id", 0))}
+	D, S := e.Cfg.Dim, q.streams
+	rows := (g.size - 1) * g.heads
+	if len(where) != 1 || g.layer < 0 || g.layer >= e.Cfg.Layers || g.size < 2 || g.size > 8 || rows < 1 || rows > 256 ||
+		rows*g.dim != D || f.Int(a+"ple.conv_kernel", 0) != 4 {
+		return nil, errors.New("engine: the n-gram table of this model is not supported")
+	}
+	for _, v := range [...]struct {
+		to *Vec[uint64]
+		k  string
+		n  int
+	}{{&g.mult, "ple.layer_multipliers", g.size}, {&g.from, "ple.head_offsets", rows}, {&g.count, "ple.head_vocab_sizes", rows}} {
+		m := &f.Meta[a+v.k]
+		if m == nil || len(m.Nums) < v.n {
+			return nil, fmt.Errorf("engine: %s is incomplete", v.k)
+		}
+		for _, x := range m.Nums[:v.n] {
+			if x < 0 || x > 1<<53 {
+				return nil, fmt.Errorf("engine: %s is out of range", v.k)
+			}
+			*v.to = append(*v.to, uint64(x))
+		}
+	}
+	t := &f.Tensors["per_layer_token_embd.weight"]
+	if t == nil || t.Cols != g.dim || t.Depth != 1 || (t.Type != gguf.Q5_0 && t.Type != gguf.F16) || g.dim%32 != 0 {
+		return nil, errors.New("engine: the n-gram table has a format that is not supported")
+	}
+	for i := range rows {
+		if g.count[i] == 0 || g.from[i]+g.count[i] > uint64(t.Rows) {
+			return nil, errors.New("engine: the n-gram table is too short")
+		}
+	}
+	g.at, g.row, g.ty = t.Off, t.RowBytes(), t.Type
+	var err error
+	n := func(s string) string { return fmt.Sprintf("blk.%d.%s.weight", g.layer, s) }
+	if g.key, err = e.src.mat(n("ple_key"), D, D*S); err != nil {
+		return nil, err
+	}
+	if g.value, err = e.src.mat(n("ple_value"), D, D); err != nil {
+		return nil, err
+	}
+	if g.wk, err = e.src.vec(n("ple_norm_key"), D*S); err != nil {
+		return nil, err
+	}
+	if g.wq, err = e.src.vec(n("ple_norm_query"), D*S); err != nil {
+		return nil, err
+	}
+	if g.wo, err = e.src.vec(n("ple_norm_conv"), D*S); err != nil {
+		return nil, err
+	}
+	if g.wc, err = e.src.raw(n("ple_conv1d"), 4, D*S, gguf.F16); err != nil {
+		return nil, err
+	}
+	g.histRows = 3 * g.size
+	b := e.Opt.Batch * D * 4
+	if g.rows, err = metal.NewBuffer(b); err != nil {
+		return nil, err
+	}
+	if g.k, err = metal.NewBuffer(b * S); err != nil {
+		return nil, err
+	}
+	if g.v, err = metal.NewBuffer(b); err != nil {
+		return nil, err
+	}
+	if g.o, err = metal.NewBuffer(b * S); err != nil {
+		return nil, err
+	}
+	return Box(g), nil
+}
+
+unsafe @extern("madvise")
+unsafe func cmadvise(p unsafe.Ptr[byte], n uint, how int32) int32
+
+func half(b uint16) float32 {
+	e, m := int(b>>10&31), float32(b&1023)
+	v := m * (1.0 / (1 << 24))
+	if e > 0 {
+		v = (1024 + m) * (1.0 / (1 << 25))
+		for range e {
+			v *= 2
+		}
+	}
+	if b>>15 != 0 {
+		return -v
+	}
+	return v
+}
+
+// lookup finds the rows of the table for n tokens from pos on, and puts
+// them after the first row tokens' of the batch. A run does not
+// reach over the end of a text, and before the first token there is one.
+func (e *const Engine) lookup(pos int, n int, row int) {
+	if n <= 0 || e.q4 == nil || e.q4.ng == nil {
+		return
+	}
+	var g *const ngrams = &e.q4.ng
+	rows := (g.size - 1) * g.heads
+	at := make(Vec[int], n*rows)
+	base := e.src.file.Addr() + uintptr(g.at)
+	for i := range n {
+		mixed := uint64(unsafe(e.tok(pos+i).Load())) * g.mult[0]
+		cut := false
+		for s := 1; s < g.size; s++ {
+			t := g.eos
+			if !cut && pos+i-s >= 0 {
+				t = unsafe(e.tok(pos + i - s).Load())
+			}
+			cut = cut || t == g.eos
+			mixed ^= uint64(t) * g.mult[s]
+			for h := range g.heads {
+				j := (s-1)*g.heads + h
+				at[i*rows+j] = int(mixed%g.count[j]+g.from[j]) * g.row
+			}
+		}
+	}
+	// All reads are asked for first, so that the SSD does them side by side.
+	for _, o := range at {
+		p := (base + uintptr(o)) / pageSize * pageSize
+		unsafe(cmadvise(unsafe.FromAddr[byte](p), uint(int(base+uintptr(o+g.row)-p)), 3))
+	}
+	to := e.q4.ng.rows.Addr() + uintptr(row*rows*g.dim*4)
+	dim, ty := g.dim, g.ty
+	workers := min(8, ceil(len(at), 64))
+	thread.Parallel(workers, func(w int) {
+		for i := len(at) * w / workers; i < len(at)*(w+1)/workers; i++ {
+			src := unsafe.FromAddr[byte](base + uintptr(at[i]))
+			out := unsafe.FromAddr[float32](to + uintptr(i*dim*4))
+			if ty == gguf.F16 {
+				for k := range dim {
+					unsafe(out.Add(k).Store(half(uint16(src.At(2*k)) | uint16(src.At(2*k+1))<<8)))
+				}
+				continue
+			}
+			// Q5_0: a scale, 32 fifth bits, 32 times 4 bits.
+			for k := range dim {
+				b, j := k/32*22, k%32
+				d := half(uint16(unsafe(src.At(b))) | uint16(unsafe(src.At(b+1)))<<8)
+				v := int(unsafe(src.At(b + 6 + j%16)))
+				if j >= 16 {
+					v >>= 4
+				}
+				v = v&15 | int(unsafe(src.At(b + 2 + j/8)))>>uint(j%8)&1<<4
+				unsafe(out.Add(k).Store(float32(v-16) * d))
+			}
+		}
+	})
+}
+
+func all(n int, per int) metal.Grid { return metal.Grid{X: ceil(n, per), Threads: per} }
+
+// mix records folding the streams x of n rows into e.h, from row r on. With
+// add, the output e.y of the block before goes to the streams first, by the
+// weights q.w, whose first row belongs to that of e.y.
+func (e *const Engine) mix(c *metal.Cmd, m *const mixer, x metal.Slot, n int, r int, add bool, last bool) {
+	if e.q4 == nil {
+		return
+	}
+	var q *const qwen4 = &e.q4
+	D, S := e.Cfg.Dim, q.streams
+	eps := [...]int32{bits(e.Cfg.Eps)}
+	many, size := 0, 4
+	if n-r > smallRows {
+		many, size = 1, 2
+	}
+	k := q.kNorm[many]
+	if add {
+		k = q.kAddNorm[many]
+	}
+	c.Dispatch(k, metal.Grid{X: S, Y: n, Threads: 128}, 32, eps[:], x, e.y.At(0), q.w.At(0), m.gamma, q.xn.At(0))
+	c.Barrier()
+	if r == n {
+		return
+	}
+	xn := q.xn.At(r * D * S * size)
+	n -= r
+	na := [...]int32{int32(n)}
+	mul(c, &m.down, n, xn, q.li.At(0))
+	c.Barrier()
+	ks := q.kSplit
+	if last {
+		ks = q.kSplitHead
+	}
+	c.Dispatch(ks, all(n*m.down.rows, 128), 0, na[:], q.li.At(0), q.lo.At(0), q.w.At(0))
+	c.Barrier()
+	lh := halved(c, e.kHalf, n, q.low, q.lo.At(0), e.half.At(0))
+	mul(c, &m.up, n, lh, q.gate.At(0))
+	c.Barrier()
+	c.Dispatch(q.kMix[many], all(n*D/4, 256), 0, na[:], xn, q.gate.At(0), e.h.At(0))
+	c.Barrier()
+}
+
+// linear records the linear attention of n rows of e.h, into e.y. With try
+// the state stays, and what keepRows needs to go on from any row is kept.
+func (e *const Engine) linear(c *metal.Cmd, l *const layer4, n int, try bool) {
+	if e.q4 == nil {
+		return
+	}
+	var q *const qwen4 = &e.q4
+	cv := (2*q.qh + q.vh) * gdnHead
+	us := cv + q.vh*gdnHead
+	u, ba, qkv, k := q.u.At(0), q.ba.At(0), q.cv.At(0), q.kGdn
+	if try {
+		u, ba, qkv, k = l.hu, l.hba, l.hcv, q.kGdnTry
+	}
+	hh := halved(c, e.kHalf, n, e.Cfg.Dim, e.h.At(0), e.half.At(0))
+	mul(c, &l.qkvz, n, hh, u)
+	mul(c, &l.ba, n, hh, ba)
+	c.Barrier()
+	ua := [...]int32{int32(us), bits(e.Cfg.Eps)}
+	c.Dispatch(q.kConv, metal.Grid{X: 2*q.qh + q.vh, Y: n, Threads: 32}, 0, ua[:], u, l.hist, l.conv, qkv)
+	c.Barrier()
+	if !try {
+		sa := [...]int32{gdnConv - 1, int32(n), int32(us), int32(cv)}
+		c.Dispatch(q.kShift, all(cv/4, 256), 0, sa[:], u, l.hist)
+	}
+	na := [...]int32{int32(n)}
+	c.Dispatch(k, metal.Grid{X: gdnHead / 8, Y: q.vh, Threads: 32}, 0, na[:], l.state, qkv, ba, l.dt, l.la, q.a.At(0))
+	c.Barrier()
+	c.Dispatch(q.kGdnOut, metal.Grid{X: q.vh, Y: n, Threads: 32}, 0, ua[:], q.a.At(0), l.on, u)
+	c.Barrier()
+	mul(c, &l.o, n, halved(c, e.kHalf, n, q.vh*gdnHead, q.a.At(0), e.half.At(0)), e.y.At(0))
+	c.Barrier()
+}
+
+// keepRows records moving the state on by the first n rows of the last step,
+// which was a try.
+func (e *const Engine) keepRows(c *metal.Cmd, n int) {
+	if e.q4 == nil || n == 0 {
+		return
+	}
+	var q *const qwen4 = &e.q4
+	cv := (2*q.qh + q.vh) * gdnHead
+	na := [...]int32{int32(n)}
+	sa := [...]int32{gdnConv - 1, int32(n), int32(cv + q.vh*gdnHead), int32(cv)}
+	for i := range q.layers {
+		if l := &q.layers[i]; !l.full {
+			c.Dispatch(q.kShift, all(cv/4, 256), 0, sa[:], l.hu, l.hist)
+			c.Dispatch(q.kGdnKeep, metal.Grid{X: gdnHead / 8, Y: q.vh, Threads: 32}, 0, na[:], l.state, l.hcv, l.hba, l.dt, l.la, q.a.At(0))
+		}
+	}
+	if q.ng != nil {
+		var g *const ngrams = &q.ng
+		w := e.Cfg.Dim * q.streams
+		ga := [...]int32{int32(g.histRows), int32(n), int32(w), int32(w)}
+		c.Dispatch(q.kShift, all(w/4, 256), 0, ga[:], g.o.At(0), g.hist)
+	}
+	c.Barrier()
+}
+
+// look records the attention of the rows from r on of n rows of e.h, which
+// start at pos, into e.y. With r = n only the caches are filled.
+func (e *const Engine) look(c *metal.Cmd, l *const layer4, pos int, n int, r int) {
+	if e.q4 == nil {
+		return
+	}
+	var q *const qwen4 = &e.q4
+	cf := e.Cfg
+	ctx, m := e.Opt.Context, n-r
+	hh := halved(c, e.kHalf, n, cf.Dim, e.h.At(0), e.half.At(0))
+	mul(c, &l.k, n, hh, q.k.At(0))
+	mul(c, &l.v, n, hh, q.v.At(0))
+	mul(c, &l.ik, n, hh, l.raw.Add(pos*idxHead*4))
+	if m > 0 {
+		hq := e.h.At(r * cf.Dim * 4)
+		if r == 0 {
+			hq = hh
+		} else if m > smallRows {
+			hq = e.half.At(r * cf.Dim * 2)
+		}
+		mul(c, &l.q, m, hq, q.u.At(0))
+		mul(c, &l.iq, m, hq, q.iq.At(0))
+	}
+	c.Barrier()
+	eps := bits(cf.Eps)
+	ka := [...]int32{int32(pos), eps, int32(ctx)}
+	c.Dispatch(q.kK, metal.Grid{X: cf.KVHeads, Y: n, Threads: 32}, 0, ka[:], q.k.At(0), l.kNorm, q.freq.At(0), l.kc, l.kc, q.where.At(0))
+	va := [...]int32{int32(pos), int32(n), int32(ctx)}
+	c.Dispatch(q.kKeep, metal.Grid{X: ceil(cf.KVHeads*cf.HeadDim/4, 32), Y: n, Threads: 32}, 0, va[:], q.v.At(0), l.vc)
+	from, to := pos/block, (pos+n)/block
+	if to > from {
+		ba := [...]int32{int32(from), eps}
+		c.Dispatch(q.kBlock, metal.Grid{X: to - from, Threads: 32}, 0, ba[:], l.raw, l.ikn, q.freq.At(0), l.keys, q.where.At(0))
+	}
+	if m == 0 {
+		c.Barrier()
+		return
+	}
+	p := pos + r
+	qa := [...]int32{int32(p), eps, int32(ctx)}
+	c.Dispatch(q.kQ, metal.Grid{X: cf.Heads, Y: m, Threads: 32}, 0, qa[:], q.u.At(0), l.qNorm, q.freq.At(0), q.a.At(0), l.kc, q.where.At(0))
+	pick := to > q.picks // else every block is seen
+	if pick {
+		c.Dispatch(q.kIq, metal.Grid{X: q.idxN, Y: m, Threads: 32}, 0, qa[:], q.iq.At(0), l.iqn, q.freq.At(0), q.iq.At(0), l.kc, q.where.At(0))
+	}
+	c.Barrier()
+	room := alignTo(ctx/block, 32)
+	if pick {
+		fa := [...]int32{int32(p), int32(room)}
+		c.Dispatch(q.kFit, metal.Grid{X: ceil(to, 4), Y: m, Threads: 128}, 0, fa[:], q.iq.At(0), l.keys, q.fit.At(0))
+		c.Barrier()
+		c.Dispatch(q.kPick, metal.Grid{X: m, Threads: 256}, 1024, fa[:], q.fit.At(0), q.bits.At(0))
+		c.Barrier()
+	}
+	la := [...]int32{int32(p), int32(m), int32(ctx), 0, int32(room / 32)}
+	if pick {
+		la[3] = 1
+	}
+	// Both read the queries from q.a and leave the result there.
+	if m >= 8 {
+		c.Dispatch(q.kLookm, metal.Grid{X: cf.Heads, Y: ceil(m, 32), Threads: 128}, 32*cf.HeadDim*2+32*64*6+3*32*4, la[:],
+			q.a.At(0), l.kc, l.vc, q.bits.At(0), q.u.At(0), q.cv.At(0))
+	} else {
+		c.Dispatch(q.kLook, metal.Grid{X: cf.Heads, Y: m, Threads: 32 * 8}, (16+8*cf.HeadDim)*4, la[:],
+			q.a.At(0), l.kc, l.vc, q.bits.At(0), q.u.At(0), q.cv.At(0))
+	}
+	c.Barrier()
+	mul(c, &l.o, m, halved(c, e.kHalf, m, cf.Heads*cf.HeadDim, q.cv.At(0), e.half.At(0)), e.y.At(0))
+	c.Barrier()
+}
+
+// recall records what the n-gram table adds to the streams of n rows.
+func (e *const Engine) recall(c *metal.Cmd, n int, try bool) {
+	if e.q4 == nil || e.q4.ng == nil {
+		return
+	}
+	var q *const qwen4 = &e.q4
+	var g *const ngrams = &e.q4.ng
+	w := e.Cfg.Dim * q.streams
+	rh := halved(c, e.kHalf, n, e.Cfg.Dim, g.rows.At(0), e.half.At(0))
+	mul(c, &g.key, n, rh, g.k.At(0))
+	mul(c, &g.value, n, rh, g.v.At(0))
+	c.Barrier()
+	eps := [...]int32{bits(e.Cfg.Eps)}
+	c.Dispatch(q.kRecall, metal.Grid{X: q.streams, Y: n, Threads: 32}, 0, eps[:], q.x.At(0), g.k.At(0), g.v.At(0), g.wk, g.wq, g.wo, g.o.At(0))
+	c.Barrier()
+	wa := [...]int32{int32(w), int32(n)}
+	c.Dispatch(q.kRecallConv, all(n*w/4, 256), 0, wa[:], q.x.At(0), g.o.At(0), g.hist, g.wc)
+	c.Barrier()
+	if !try {
+		sa := [...]int32{int32(g.histRows), int32(n), int32(w), int32(w)}
+		c.Dispatch(q.kShift, all(w/4, 256), 0, sa[:], g.o.At(0), g.hist)
+		c.Barrier()
+	}
+}
+
+// attend records layer i up to the choice of its experts, and says how many
+// rows go on.
+func (e *const Engine) attend(c *metal.Cmd, i int, pos int, n int, w want, try bool) int {
+	if e.q4 == nil {
+		return 0
+	}
+	var q *const qwen4 = &e.q4
+	l := &q.layers[i]
+	x := q.x.At(0)
+	if q.ng != nil && q.ng.layer == i {
+		if i > 0 {
+			// The streams must have everything before the table is asked.
+			e.mix(c, &l.pre, x, n, n, true, false)
+		}
+		e.recall(c, n, try)
+		e.mix(c, &l.pre, x, n, 0, false, false)
+	} else {
+		e.mix(c, &l.pre, x, n, 0, i > 0, false)
+	}
+	r := 0
+	if l.full {
+		if i == len(q.layers)-1 && q.g == nil {
+			if w == wantNone {
+				r = n
+			} else if w == wantLast {
+				r = n - 1
+			}
+		}
+		e.look(c, l, pos, n, r)
+	} else {
+		e.linear(c, l, n, try)
+	}
+	if r < n {
+		e.choose4(c, l, &e.layers[i], x, r, n-r)
+	}
+	return n - r
+}
+
+// choose4 records the choice of experts for m rows from row r of the streams
+// x on, to which the output of the attention, e.y, belongs.
+func (e *const Engine) choose4(c *metal.Cmd, l *const layer4, m4 *const layer, x metal.Slot, r int, m int) {
+	if e.q4 == nil {
+		return
+	}
+	var q *const qwen4 = &e.q4
+	if r > 0 {
+		// The weights of those rows go to the front, where mix wants them.
+		a := [...]int32{int32(q.streams), 1, 0, int32(m)}
+		c.Dispatch(e.kCopy, all(m*q.streams/4, 32), 0, a[:], q.w.At(r*q.streams*4), q.w.At(0))
+		c.Barrier()
+	}
+	e.mix(c, &l.mid, x.Add(r*e.Cfg.Dim*q.streams*4), m, 0, true, false)
+	hf := halved(c, e.kHalf, m, e.Cfg.Dim, e.h.At(0), e.half.At(0))
+	mul(c, &m4.ffGate, m, hf, e.g.At(0))
+	mul(c, &m4.ffUp, m, hf, e.u.At(0))
+	e.route(c, m4, m, hf)
+}
+
+// think records the experts of a layer for m rows.
+func (e *const Engine) think(c *metal.Cmd, l *const layer4, x *const layer, m int) {
+	if e.q4 == nil {
+		return
+	}
+	cf := e.Cfg
+	act := [...]int32{int32(m * cf.FF / 4)}
+	c.Dispatch(e.kAct, all(m*cf.FF/4, 256), 0, act[:], e.g.At(0), e.u.At(0))
+	c.Barrier()
+	mul(c, &x.ffDown, m, halved(c, e.kHalf, m, cf.FF, e.u.At(0), e.half.At(0)), e.q4.z.At(0))
+	e.experts(c, x, m, e.h.At(0))
+	none := [...]int32{0}
+	c.Dispatch(e.q4.kShare, metal.Grid{X: m, Threads: 32}, 0, none[:], e.h.At(0), l.gate, e.q4.z.At(0), e.y.At(0))
+	c.Barrier()
+}
+
+// lookUp records getting the embeddings of n tokens from pos on, or what
+// stands for them in pictures, into x.
+func (e *const Engine) lookUp(c *metal.Cmd, pos int, n int, x metal.Slot) {
+	e.embed(c, e.toks, pos, n, x)
+	c.Barrier()
+	for _, r := range e.pasted {
+		a := [...]int32{int32(e.Cfg.Dim), 1, 0, int32(r.n)}
+		at := r.from * e.Cfg.Dim * 4
+		c.Dispatch(e.kCopy, all(r.n*e.Cfg.Dim/4, 256), 0, a[:], e.pics.At(at), x.Add(at))
+	}
+	if len(e.pasted) > 0 {
+		c.Barrier()
+	}
+}
+
+func (e *const Engine) startQwen4(c *metal.Cmd, pos int, n int) {
+	if e.q4 == nil {
+		return
+	}
+	e.lookUp(c, pos, n, e.h.At(0))
+	D, S := e.Cfg.Dim, e.q4.streams
+	a := [...]int32{int32(D), int32(S), int32(n)}
+	c.Dispatch(e.q4.kInit, all(n*D*S/4, 256), 0, a[:], e.h.At(0), e.q4.x.At(0))
+	c.Barrier()
+}
+
+// finish records the logits after the last layer, from which m of n rows came.
+func (e *const Engine) finish(c *metal.Cmd, n int, m int, w want) {
+	if e.q4 == nil || m == 0 {
+		return
+	}
+	r := 0 // of the m rows, where logits start
+	if w == wantNone {
+		r = m
+	} else if w == wantLast {
+		r = m - 1
+	}
+	D := e.Cfg.Dim
+	e.mix(c, &e.q4.head, e.q4.x.At((n-m)*D*e.q4.streams*4), m, r, true, true)
+	if r < m {
+		mul(c, &e.out, m-r, halved(c, e.kHalf, m-r, D, e.h.At(0), e.half.At(0)), e.logits.At(0))
+	}
+}
+
+func (e *const Engine) encodeQwen4(c *metal.Cmd, pos int, n int, w want) {
+	if e.q4 == nil {
+		return
+	}
+	e.startQwen4(c, pos, n)
+	m := n
+	for i := range e.layers {
+		if m = e.attend(c, i, pos, n, w, false); m > 0 {
+			e.think(c, &e.q4.layers[i], &e.layers[i], m)
+		}
+	}
+	e.finish(c, n, m, w)
+}
+
+// tryOut evaluates tokens as run does, but leaves the state for keepRows.
+func (e *const Engine) tryOut(pos int, n int, tail func(c *metal.Cmd)) (float64, error) {
+	if n > hold {
+		return 0, errors.New("engine: too many guesses")
+	}
+	return e.walk(pos, n, 0, wantAll, true, tail)
+}
+
+func (e *const Engine) runQwen4(pos int, n int, w want, tail func(c *metal.Cmd)) (float64, error) {
+	return e.walk(pos, n, 0, w, false, tail)
+}
+
+// walk evaluates n tokens from pos on.
+func (e *const Engine) walk(pos int, n int, read int, w want, try bool, tail func(c *metal.Cmd)) (float64, error) {
+	if e.q4 == nil {
+		return 0, errors.New("engine: not a Qwen 4")
+	}
+	var q *const qwen4 = &e.q4
+	if pos == 0 {
+		unsafe(cmemset(unsafe.FromAddr[byte](q.state.Addr()), 0, uint(q.state.Len())))
+		if q.g != nil {
+			unsafe(cmemset(unsafe.FromAddr[byte](q.g.h.Addr()), 0, uint(e.Cfg.Dim*q.streams*4)))
+		}
+		q.at.Set(0)
+	}
+	if at := q.at.Get(); at != pos {
+		return 0, fmt.Errorf("engine: the state is at token %d, not %d", at, pos)
+	}
+	q.at.Set(-1) // until all went well
+	gpu := 0.0
+	c := metal.Begin()
+	// The layers before the one with the table run while the table is read,
+	// and while the layers after it are recorded.
+	first := metal.Cmd{}
+	split := false
+	e.startQwen4(&c, pos, n)
+	m := n
+	for i := range e.layers {
+		if q.ng != nil && q.ng.layer == i {
+			if i > 0 {
+				c.Commit()
+				if e.pool == nil {
+					first = move c
+					split = true
+				} else {
+					g, err := c.Wait()
+					if err != nil {
+						return 0, err
+					}
+					gpu += g
+				}
+				c = metal.Begin()
+			}
+			if !split {
+				e.lookup(pos+read, n-read, read)
+			}
+		}
+		m = e.attend(&c, i, pos, n, w, try)
+		if m == 0 {
+			break
+		}
+		if e.pool != nil {
+			c.Commit()
+			g, err := c.Wait()
+			if err != nil {
+				return 0, err
+			}
+			gpu += g
+			if err := e.fetch(i, m); err != nil {
+				return 0, err
+			}
+			c = metal.Begin()
+		}
+		e.think(&c, &q.layers[i], &e.layers[i], m)
+	}
+	e.finish(&c, n, m, w)
+	c.Barrier()
+	tail(&c)
+	if split {
+		e.lookup(pos+read, n-read, read)
+	}
+	c.Commit()
+	if split {
+		g, err := first.Wait()
+		if err != nil {
+			c.Wait()
+			return 0, err
+		}
+		gpu += g
+	}
+	g, err := c.Wait()
+	if err != nil {
+		return 0, err
+	}
+	if try {
+		q.at.Set(pos)
+	} else {
+		q.at.Set(pos + n)
+	}
+	return gpu + g, nil
+}
+
+unsafe @extern("memset")
+unsafe func cmemset(p unsafe.Ptr[byte], v int32, n uint) unsafe.Ptr[byte]
+
+// rewind gets the cache ready to go on after its first keep tokens, or fewer
+// if that is not possible, and says after how many.
+func (e *Engine) rewind(keep int) (int, error) {
+	if e.q4 == nil {
+		return keep, nil
+	}
+	q := &e.q4
+	// Copies of other texts are of no use any more.
+	n := 0
+	for i := range q.saved {
+		if q.saved[i].at > keep {
+			q.saved[i].at = 0
+		}
+	}
+	if q.at.Get() == keep {
+		return keep, nil
+	}
+	best := -1
+	for i := range q.saved {
+		if q.saved[i].at > n {
+			best, n = i, q.saved[i].at
+		}
+	}
+	if best >= 0 {
+		from := q.saved[best].buf.Addr()
+		unsafe(cmemcpy(unsafe.FromAddr[byte](q.state.Addr()), unsafe.FromAddr[byte](from), uint(q.state.Len())))
+		if q.g != nil {
+			unsafe(cmemcpy(unsafe.FromAddr[byte](q.g.h.Addr()), unsafe.FromAddr[byte](from+uintptr(q.state.Len())), uint(e.Cfg.Dim*q.streams*4)))
+		}
+		q.at.Set(n)
+	}
+	return n, nil // the first run after 0 tokens clears the state
+}
+
+// remember keeps a copy of the state after the first n tokens.
+func (e *Engine) remember(n int) error {
+	if e.q4 == nil || n <= 0 {
+		return nil
+	}
+	q := &e.q4
+	i := -1
+	for j := range q.saved {
+		if q.saved[j].at == 0 || q.saved[j].at == n {
+			i = j
+		}
+	}
+	if i < 0 && len(q.saved) < copies {
+		b, err := metal.NewBuffer(q.state.Len() + e.Cfg.Dim*q.streams*4)
+		if err != nil {
+			return err
+		}
+		q.saved = append(q.saved, copied{buf: b})
+		i = len(q.saved) - 1
+	}
+	if i < 0 {
+		i = q.next % copies
+		q.next++
+	}
+	unsafe(cmemcpy(unsafe.FromAddr[byte](q.saved[i].buf.Addr()), unsafe.FromAddr[byte](q.state.Addr()), uint(q.state.Len())))
+	if q.g != nil {
+		unsafe(cmemcpy(unsafe.FromAddr[byte](q.saved[i].buf.Addr()+uintptr(q.state.Len())), unsafe.FromAddr[byte](q.g.h.Addr()), uint(e.Cfg.Dim*q.streams*4)))
+	}
+	q.saved[i].at = n
+	return nil
+}
+
+// ---- guessing ahead ------------------------------------------------------------------
+
+// residuals records copying the streams of the last step's n rows to row to
+// of what the guesser reads.
+func (e *const Engine) residuals(c *metal.Cmd, n int, to int) {
+	if e.q4 == nil || e.q4.g == nil {
+		return
+	}
+	w := e.Cfg.Dim * e.q4.streams
+	a := [...]int32{int32(w), 1, 0, int32(n)}
+	c.Dispatch(e.kCopy, all(n*w/4, 256), 0, a[:], e.q4.x.At(0), e.q4.g.h.At(to*w*4))
+	c.Barrier()
+}
+
+// front records moving row n of the residuals to the front.
+func (e *const Engine) front(c *metal.Cmd, n int) {
+	if e.q4 == nil || e.q4.g == nil || n == 0 {
+		return
+	}
+	w := e.Cfg.Dim * e.q4.streams
+	a := [...]int32{int32(w), 1, 0, 1}
+	c.Dispatch(e.kCopy, all(w/4, 256), 0, a[:], e.q4.g.h.At(n*w*4), e.q4.g.h.At(0))
+	c.Barrier()
+}
+
+// foresee records n tokens from pos on going through the guesser, each with
+// the residual in h of the token before it. With guess, the last row gives a
+// token, how likely it is, and a residual for the next guess in g.r.
+func (e *const Engine) foresee(c *metal.Cmd, pos int, n int, h metal.Slot, guess bool) {
+	if e.q4 == nil || e.q4.g == nil {
+		return
+	}
+	var q *const qwen4 = &e.q4
+	var g *const guesser = &e.q4.g
+	D, S := e.Cfg.Dim, q.streams
+	e.lookUp(c, pos, n, g.e.At(0))
+	na := [...]int32{bits(e.Cfg.Eps), 0}
+	c.Dispatch(g.kE, metal.Grid{X: n, Threads: 256}, 128, na[:], g.e.At(0), g.e.At(0), g.en1.At(0), g.en, g.en)
+	c.Dispatch(g.kH, metal.Grid{X: n, Threads: 256}, 128, na[:], h, h, g.hs.At(0), g.hn, g.hn)
+	c.Barrier()
+	k := 0
+	if n*S > smallRows {
+		k = 1
+	}
+	pa := [...]int32{int32(n)}
+	c.Dispatch(g.kPair[k], all(n*S*D/2, 256), 0, pa[:], g.en1.At(0), g.hs.At(0), g.in.At(0))
+	c.Barrier()
+	mul(c, &g.join, n*S, g.in.At(0), g.r.At(0))
+	c.Barrier()
+	e.mix(c, &g.l.pre, g.r.At(0), n, 0, false, false)
+	r := n
+	if guess {
+		r = n - 1
+	}
+	e.look(c, &g.l, pos, n, r)
+	if !guess {
+		return
+	}
+	x := g.r.At(r * D * S * 4)
+	e.choose4(c, &g.l, &g.x, g.r.At(0), r, 1)
+	e.think(c, &g.l, &g.x, 1)
+	e.mix(c, &g.head, x, 1, 0, true, true)
+	mul(c, &e.out, 1, e.h.At(0), e.logits.At(0))
+	c.Barrier()
+	va := [...]int32{int32(e.Cfg.Vocab)}
+	c.Dispatch(g.kSure, metal.Grid{X: 1, Threads: 1024}, 32*8, va[:], e.logits.At(0), g.tok.At(0), g.p.At(0))
+	if r > 0 {
+		ca := [...]int32{int32(D * S), 1, 0, 1}
+		c.Dispatch(e.kCopy, all(D*S/4, 256), 0, ca[:], x, g.r.At(0))
+	}
+	c.Barrier()
+}
+
+// absorb4 records the guesser taking in the last step's n tokens from pos on.
+func (e *const Engine) absorb4(c *metal.Cmd, pos int, n int) {
+	if e.q4 == nil || e.q4.g == nil {
+		return
+	}
+	e.residuals(c, n, 1)
+	e.foresee(c, pos, n, e.q4.g.h.At(0), false)
+	e.front(c, n)
+}
+
+
+// guessOnce records one guess, for StepBench.
+func (e *const Engine) guessOnce(c *metal.Cmd, pos int) {
+	if e.q4 != nil && e.q4.g != nil {
+		e.foresee(c, pos, 1, e.q4.g.h.At(0), true)
+	}
+}
+
+func (e *const Engine) foreseen() bool { return e.q4 != nil && e.q4.g != nil }
+
+// speculate4 is speculate with the model's own guesser.
+func (e *const Engine) speculate4(at int, n int, s *const Sampling, st *Stats, f func(t int32) bool) (int, error) {
+	if e.q4 == nil || e.q4.g == nil {
+		return 0, errors.New("engine: no guesser")
+	}
+	var q *const qwen4 = &e.q4
+	var g *const guesser = &e.q4.g
+	fresh := 0 // tokens before the one at at that the guesser has not seen
+	kept := 0  // rows of the last try the state has not
+	most := min(hold-1, max(1, e.Opt.Guesses))
+	if e.Opt.Guesses <= 0 {
+		// Up to smallRows rows give the same as one at a time, to the bit.
+		most = smallRows - 1
+	}
+	var guess, got [hold]int32
+	var conf [hold]float32
+	p := newPace(!e.whole())
+	p.plain = true
+	for stop := false; st.Tokens < n && !stop; {
+		m := 0
+		drew := p.draft()
+		read := 0 // rows whose n-grams are looked up
+		if drew {
+			w0 := metal.Now()
+			hope := 1.0
+			for m < most {
+				c := metal.Begin()
+				if m == 0 {
+					e.keepRows(&c, kept)
+					e.foresee(&c, at-fresh, fresh+1, g.h.At(0), true)
+					e.front(&c, fresh)
+				} else {
+					e.foresee(&c, at+m, 1, g.r.At(0), true)
+				}
+				c.Commit()
+				e.lookup(at+m, 1, m)
+				t, err := c.Wait()
+				read = m + 1
+				if err != nil {
+					return 0, err
+				}
+				st.GPUSeconds += t
+				if m == 0 {
+					q.at.Set(at)
+					fresh, kept = 0, 0
+				}
+				guess[m] = unsafe(unsafe.FromAddr[int32](g.tok.Addr()).Load())
+				conf[m] = unsafe(unsafe.FromAddr[float32](g.p.Addr()).Load())
+				unsafe(e.tok(at + 1 + m).Store(guess[m]))
+				hope *= p.holds(m, conf[m])
+				m++
+				if !p.worth(hope, m, (metal.Now()-w0)/float64(m)) {
+					break
+				}
+			}
+			m = p.length(conf[:m], metal.Now()-w0)
+		} else if fresh > 0 || kept > 0 {
+			c := metal.Begin()
+			e.keepRows(&c, kept)
+			if fresh > 0 {
+				e.foresee(&c, at-fresh, fresh, g.h.At(0), false)
+				e.front(&c, fresh)
+			}
+			c.Commit()
+			if _, err := c.Wait(); err != nil {
+				return 0, err
+			}
+			q.at.Set(at)
+			fresh, kept = 0, 0
+		}
+		w0 := metal.Now()
+		var t float64
+		var err error
+		if m == 0 {
+			// The guesser saw the token already if it was asked.
+			t, err = e.step4(at, 1, min(1, read), wantLast, s, !drew, false)
+		} else {
+			t, err = e.step4(at, m+1, min(m+1, read), wantAll, s, false, true)
+		}
+		if err != nil {
+			return 0, err
+		}
+		st.GPUSeconds += t
+		ok := 0
+		for {
+			got[ok] = e.choose(ok, at+1+ok, s)
+			if ok == m || got[ok] != guess[ok] {
+				break
+			}
+			ok++
+		}
+		p.learn(m, ok, metal.Now()-w0)
+		st.Spec.Rounds++
+		st.Spec.Drafted += m
+		st.Spec.Accepted += ok
+		unsafe(e.tok(at + 1 + ok).Store(got[ok]))
+		for i := 0; i <= ok && st.Tokens < n && !stop; i++ {
+			stop = !f(got[i])
+			st.Tokens++
+		}
+		fresh = ok
+		if m > 0 {
+			kept = ok + 1
+		}
+		at += ok + 1
+	}
+	if fresh > 0 || kept > 0 {
+		c := metal.Begin()
+		e.keepRows(&c, kept)
+		if fresh > 0 {
+			e.foresee(&c, at-fresh, fresh, g.h.At(0), false)
+			e.front(&c, fresh)
+		}
+		c.Commit()
+		if _, err := c.Wait(); err != nil {
+			return 0, err
+		}
+		q.at.Set(at)
+	}
+	return at, nil
+}
+
+// step4 is step for speculate4: with absorb the guesser takes the tokens in,
+// else their residuals wait for it. A try leaves the state as it was.
+func (e *const Engine) step4(pos int, n int, read int, w want, s *const Sampling, absorb bool, try bool) (float64, error) {
+	rows := n
+	if !s.plain() {
+		rows = 0
+	}
+	va := [...]int32{int32(e.Cfg.Vocab)}
+	return e.walk(pos, n, read, w, try, func(c *metal.Cmd) {
+		if rows > 0 {
+			c.Dispatch(e.kArg, metal.Grid{X: rows, Threads: 1024}, 32*8, va[:], e.logits.At(0), e.best.At(0))
+		}
+		if absorb {
+			e.absorb4(c, pos, n)
+		} else {
+			e.residuals(c, n, 0)
+		}
+	})
+}

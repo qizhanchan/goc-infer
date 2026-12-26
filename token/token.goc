@@ -17,6 +17,7 @@ type pattern int
 const (
 	qwen2 pattern = iota
 	o200k
+	qwen4 // qwen2, but marks belong to words
 )
 
 // A Tokenizer is a vocabulary with its merges.
@@ -59,6 +60,9 @@ func New(f *const gguf.File) (Tokenizer, error) {
 	switch p := f.Str("tokenizer.ggml.pre"); p {
 	case "qwen2":
 		t.pat = qwen2
+	case "qwen4", "qwen35":
+		t.pat = qwen4
+		t.whole = p == "qwen4"
 	case "llama4", "gpt-4o":
 		t.pat = o200k
 	default:
@@ -121,7 +125,7 @@ func New(f *const gguf.File) (Tokenizer, error) {
 			}
 		}
 	}
-	t.whole = f.Int("goc.tokenizer.ignore_merges", 0) != 0
+	t.whole = t.whole || f.Int("goc.tokenizer.ignore_merges", 0) != 0
 	t.BOS = int32(f.Int("tokenizer.ggml.bos_token_id", -1))
 	t.AddBOS = f.Int("tokenizer.ggml.add_bos_token", 0) != 0
 	if e := f.Int("tokenizer.ggml.eos_token_id", -1); e >= 0 {
@@ -245,12 +249,15 @@ func (t *const Tokenizer) next(r []const rune) int {
 		if n := contraction(r); n > 0 {
 			return n
 		}
+		in := func(c rune) bool { return letter(c) || (t.pat == qwen4 && unicode.IsMark(c)) }
+		// Any one character may come before a word, but it is never given up
+		// for one that could begin the word itself.
 		i := 0
-		if !newline(r[0]) && !letter(r[0]) && !number(r[0]) {
+		if !newline(r[0]) && !letter(r[0]) && !number(r[0]) && len(r) > 1 && in(r[1]) {
 			i = 1
 		}
-		if i < len(r) && letter(r[i]) {
-			for i < len(r) && letter(r[i]) {
+		if i < len(r) && in(r[i]) {
+			for i < len(r) && in(r[i]) {
 				i++
 			}
 			return i
@@ -263,7 +270,8 @@ func (t *const Tokenizer) next(r []const rune) int {
 		}
 		return n
 	}
-	other := func(c rune) bool { return !unicode.IsSpace(c) && !letter(c) && !number(c) }
+	marks := t.pat == qwen4
+	other := func(c rune) bool { return !unicode.IsSpace(c) && !letter(c) && !number(c) && !(marks && unicode.IsMark(c)) }
 	i := 0
 	if r[0] == ' ' {
 		i = 1

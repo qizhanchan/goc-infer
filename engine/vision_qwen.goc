@@ -1,0 +1,323 @@
+package engine
+
+import (
+	"errors"
+	"fmt"
+	"math"
+
+	"github.com/qizhanchan/goc-infer/gguf"
+	"github.com/qizhanchan/goc-infer/metal"
+)
+
+// The vision encoder of Qwen 3 VL, which Qwen 4 has too: patches of 16 × 16
+// pixels that all see each other in every layer. Every 2 × 2 patches become
+// one token.
+
+// loadQwenVision opens the encoder.
+func loadQwenVision(move src source, maxTokens int) (Vision, error) {
+	var f *const gguf.File = &src.file
+	c := "clip.vision."
+	out := &f.Tensors["mm.2.weight"]
+	pos := &f.Tensors["v.position_embd.weight"]
+	bias := &f.Tensors["mm.2.bias"]
+	pb := &f.Tensors["v.patch_embd.bias"]
+	if out == nil || pos == nil || bias == nil || pb == nil || pos.Type != gguf.F32 || bias.Type != gguf.F32 || pb.Type != gguf.F32 || bias.Cols != out.Rows {
+		return _, errors.New("engine: the vision encoder is incomplete")
+	}
+	dim, off, cols, cells, outOff, patchOff := out.Rows, pos.Off, pos.Cols, pos.Rows, bias.Off, pb.Off
+	n := f.Int(c+"block_count", 0)
+	patch, width, ff, heads := f.Int(c+"patch_size", 0), f.Int(c+"embedding_length", 0), f.Int(c+"feed_forward_length", 0), f.Int(c+"attention.head_count", 0)
+	eps, merge := float32(f.Float(c+"attention.layer_norm_epsilon", 1e-6)), f.Int(c+"spatial_merge_size", 0)
+	grid := int(math.Sqrt(float64(cells)))
+	if v := &f.Meta[c+"is_deepstack_layers"]; v != nil {
+		for _, x := range v.Nums {
+			if x != 0 {
+				return _, errors.New("engine: a vision encoder with more than one output is not supported")
+			}
+		}
+	}
+	if n <= 0 || patch <= 0 || heads <= 0 || width != heads*72 || width%64 != 0 || cols != width || grid*grid != cells || pb.Cols != width ||
+		merge != visionMerge || maxTokens < 2 || maxTokens > 4096 {
+		return _, errors.New("engine: this kind of vision encoder is not supported")
+	}
+	v := Vision{src: move src, Dim: dim, Patch: patch, MaxTokens: maxTokens, width: width, ff: ff, heads: heads, eps: eps, grid: grid, posOff: off,
+		Qwen: true, head: 72, outOff: outOff, patchOff: patchOff}
+	if err := v.setupQwen(n); err != nil {
+		return _, err
+	}
+	return v, nil
+}
+
+func (v *Vision) setupQwen(n int) error {
+	w := v.width
+	s := &v.src
+	var err error
+	for i, name := range [...]string{"v.patch_embd.weight", "v.patch_embd.weight.1"} {
+		t := &s.file.Tensors[name]
+		if t == nil || t.Type != gguf.F32 || t.Cols != v.Patch || t.Rows != v.Patch || t.Depth != 3*w {
+			return fmt.Errorf("engine: the vision encoder has no usable %s", name)
+		}
+		off := t.Off
+		if i == 0 {
+			v.w0 = s.at(off)
+		} else {
+			v.w1 = s.at(off)
+		}
+	}
+	if v.post, err = s.lnorm("v.post_ln", w); err != nil {
+		return err
+	}
+	inner := w * visionMerge * visionMerge
+	if v.mm[0], err = s.mat("mm.0.weight", inner, inner); err != nil {
+		return err
+	}
+	if v.mm[1], err = s.mat("mm.2.weight", inner, v.Dim); err != nil {
+		return err
+	}
+	if v.bias[0], err = s.vec("mm.0.bias", inner); err != nil {
+		return err
+	}
+	// The kernels take 64 columns at a time, so the feed-forward part gets
+	// some more neurons that do nothing.
+	ff := v.ff
+	wide := ceil(ff, 64) * 64
+	up, down, ub := wide*w*2, w*wide*2, wide*4
+	pad, err := metal.NewBuffer(n * (up + down + ub))
+	if err != nil {
+		return err
+	}
+	unsafe(cmemset(unsafe.FromAddr[byte](pad.Addr()), 0, uint(pad.Len())))
+	base := s.file.Addr()
+	put := func(to int, name string, cols int, rows int, stride int, t gguf.Type) error {
+		x, err := s.weight(name, cols, rows)
+		if err != nil {
+			return err
+		}
+		if x.Type != t {
+			return fmt.Errorf("engine: tensor %s is %s, not %s", name, x.Type.String(), t.String())
+		}
+		for r := range rows {
+			unsafe(cmemcpy(unsafe.FromAddr[byte](pad.Addr()+uintptr(to+r*stride)), unsafe.FromAddr[byte](base+uintptr(x.Off+r*x.RowBytes())), uint(x.RowBytes())))
+		}
+		return nil
+	}
+	ats := Vec[int]{}
+	for i := range n {
+		name := func(x string) string { return fmt.Sprintf("v.blk.%d.%s", i, x) }
+		at := i * (up + down + ub)
+		if err := put(at, name("ffn_up.weight"), w, ff, w*2, gguf.BF16); err != nil {
+			return err
+		}
+		if err := put(at+up, name("ffn_down.weight"), ff, w, wide*2, gguf.BF16); err != nil {
+			return err
+		}
+		if err := put(at+up+down, name("ffn_up.bias"), ff, 1, ub, gguf.F32); err != nil {
+			return err
+		}
+		ats = append(ats, at)
+	}
+	v.ff = wide
+	for i, at := range ats {
+		name := func(x string) string { return fmt.Sprintf("v.blk.%d.%s", i, x) }
+		l := sight{upb: pad.At(at + up + down)}
+		if l.up, err = s.matAt(pad.At(at), gguf.BF16, w, wide); err != nil {
+			return err
+		}
+		if l.down, err = s.matAt(pad.At(at+up), gguf.BF16, wide, w); err != nil {
+			return err
+		}
+		for _, x := range [...]struct {
+			m    *mat
+			b    *metal.Slot
+			name string
+			r    int
+		}{{&l.qkv, &l.qkvb, "attn_qkv", 3 * w}, {&l.o, &l.ob, "attn_out", w}} {
+			t, err := s.weight(name(x.name)+".weight", w, x.r)
+			if err != nil {
+				return err
+			}
+			if *x.m, err = s.matAt(s.at(t.Off), t.Type, w, x.r); err != nil {
+				return err
+			}
+			if *x.b, err = s.vec(name(x.name)+".bias", x.r); err != nil {
+				return err
+			}
+		}
+		if l.downb, err = s.vec(name("ffn_down.bias"), w); err != nil {
+			return err
+		}
+		if l.n1, err = s.lnorm(name("ln1"), w); err != nil {
+			return err
+		}
+		if l.n2, err = s.lnorm(name("ln2"), w); err != nil {
+			return err
+		}
+		v.layers = append(v.layers, l)
+	}
+	for _, k := range [...]struct {
+		k       *metal.Kernel
+		name    string
+		a, b, c int
+	}{
+		{&v.kPatch, "patch", 0, 0, 0}, {&v.kNorm, "lnorm", w, 0, 0}, {&v.kAdd, "lnorm", w, 1, 0}, {&v.kRot, "vrope2", v.head, 1, 0},
+		{&v.kPlain, "vrope2", v.head, 0, 0}, {&v.kAttn, "vattn72", 0, 0, 0}, {&v.kGelu, "gelu", inner, 1, 0}, {&v.kGeluB, "gelu", wide, 1, 1},
+		{&v.kHalf, "tohalf", 0, 0, 0},
+	} {
+		if *k.k, err = s.kernel(k.name, int32(k.a), int32(k.b), int32(k.c)); err != nil {
+			return err
+		}
+	}
+	p := v.MaxTokens*visionMerge*visionMerge + visionPad
+	big := max(p*w, min(p, visionRows)*wide)
+	for _, b := range [...]struct {
+		b *metal.Buffer
+		n int
+	}{
+		{&v.px, p * 3 * v.Patch * v.Patch * 4}, {&v.at, p * 8}, {&v.freq, v.head / 4 * 4},
+		{&v.x, p * w * 4}, {&v.h, p * w * 4}, {&v.y, p * w * 4}, {&v.q, 3 * p * w * 4},
+		{&v.qh, p * w * 2}, {&v.kh, p * w * 2}, {&v.vh, p * w * 2}, {&v.a, p * w * 4}, {&v.u, big * 4}, {&v.half, big * 2},
+	} {
+		if *b.b, err = metal.NewBuffer(b.n); err != nil {
+			return err
+		}
+	}
+	fr := unsafe.FromAddr[float32](v.freq.Addr())
+	for i := range v.head / 4 {
+		unsafe(fr.Add(i).Store(float32(math.Pow(10000, -float64(i)/float64(v.head/4)))))
+	}
+	return nil
+}
+
+// between gives the two positions around cell i of n when the first and the
+// last cells are on the first and the last of size, and how much of the
+// second to take.
+func between(i int, n int, size int) (int, int, float32) {
+	if n < 2 {
+		return 0, 0, 0
+	}
+	y := float64(i) * float64(size-1) / float64(n-1)
+	a := min(int(y), size-1)
+	return a, min(a+1, size-1), float32(y - float64(a))
+}
+
+func (v *Vision) encodeQwen(rgb []const byte, width int, height int) (Vec[float32], error) {
+	p, w := v.Patch, v.width
+	gw, gh := width/p, height/p
+	n := gw * gh
+	rows := n / (visionMerge * visionMerge)
+	if rows > v.MaxTokens || rows < 2 {
+		return _, fmt.Errorf("engine: a picture of %d tokens is not between 2 and %d", rows, v.MaxTokens)
+	}
+	px := unsafe.FromAddr[float32](v.px.Addr())
+	at := unsafe.FromAddr[int32](v.at.Addr())
+	x := unsafe.FromAddr[float32](v.x.Addr())
+	pos := unsafe.FromAddr[float32](v.src.file.Addr() + uintptr(v.posOff))
+	pb := unsafe.FromAddr[float32](v.src.file.Addr() + uintptr(v.patchOff))
+	for i := range n {
+		// The 4 patches of a token are next to each other.
+		t, s := i/4, i%4
+		gy, gx := t/(gw/2)*2+s/2, t%(gw/2)*2+s%2
+		unsafe(at.Add(2 * i).Store(int32(gx)))
+		unsafe(at.Add(2*i + 1).Store(int32(gy)))
+		o := i * 3 * p * p
+		for c := range 3 {
+			for py := range p {
+				for q := range p {
+					u := float32(rgb[((gy*p+py)*width+gx*p+q)*3+c])
+					unsafe(px.Add(o).Store((u/255 - 0.5) / 0.5))
+					o++
+				}
+			}
+		}
+		y0, y1, fy := between(gy, gh, v.grid)
+		x0, x1, fx := between(gx, gw, v.grid)
+		a, b := pos.Add((y0*v.grid+x0)*w), pos.Add((y0*v.grid+x1)*w)
+		c, d := pos.Add((y1*v.grid+x0)*w), pos.Add((y1*v.grid+x1)*w)
+		for e := range w {
+			z := unsafe(a.At(e))*(1-fx)*(1-fy) + unsafe(b.At(e))*fx*(1-fy) + unsafe(c.At(e))*(1-fx)*fy + unsafe(d.At(e))*fx*fy
+			unsafe(x.Add(i*w + e).Store(z + unsafe(pb.At(e))))
+		}
+	}
+	c := metal.Begin()
+	pa := [...]int32{int32(3 * p * p), int32(w), int32(n)}
+	c.Dispatch(v.kPatch, metal.Grid{X: ceil(w, 64), Y: n, Threads: 64}, 0, pa[:], v.w0, v.w1, v.px.At(0), v.x.At(0))
+	c.Barrier()
+	v.norm(&c, v.kNorm, n, v.x, v.post.w, v.layers[0].n1, v.h)
+	c.Barrier()
+	for i := range v.layers {
+		next := v.post
+		if i < len(v.layers)-1 {
+			next = v.layers[i+1].n1
+		}
+		v.layerQwen(&c, &v.layers[i], next, n)
+		if i%8 == 7 {
+			// Let the screen have a turn.
+			c.Commit()
+			if _, err := c.Wait(); err != nil {
+				return _, err
+			}
+			c = metal.Begin()
+		}
+	}
+	m := &v.mm[0]
+	h := halved(&c, v.kHalf, rows, m.cols, v.h.At(0), v.half.At(0))
+	mul(&c, m, rows, h, v.y.At(0))
+	c.Barrier()
+	a := [...]int32{int32(rows * m.rows / 4)}
+	c.Dispatch(v.kGelu, all(rows*m.rows/4, 256), 0, a[:], v.y.At(0), v.bias[0])
+	c.Barrier()
+	last := &v.mm[1]
+	h = halved(&c, v.kHalf, rows, last.cols, v.y.At(0), v.half.At(0))
+	mul(&c, last, rows, h, v.u.At(0))
+	c.Barrier()
+	c.Commit()
+	if _, err := c.Wait(); err != nil {
+		return _, err
+	}
+	out := make(Vec[float32], rows*v.Dim)
+	from := unsafe.FromAddr[float32](v.u.Addr())
+	bias := unsafe.FromAddr[float32](v.src.file.Addr() + uintptr(v.outOff))
+	for i := range out {
+		out[i] = unsafe(from.At(i)) + unsafe(bias.At(i%v.Dim))
+	}
+	return out, nil
+}
+
+func (v *const Vision) layerQwen(c *metal.Cmd, l *const sight, next lnormAt, n int) {
+	w := v.width
+	mul(c, &l.qkv, n, halved(c, v.kHalf, n, w, v.h.At(0), v.half.At(0)), v.q.At(0))
+	c.Barrier()
+	g := all(n*w/2, 256)
+	for i, x := range [...]struct {
+		k  metal.Kernel
+		to metal.Buffer
+	}{{v.kRot, v.qh}, {v.kRot, v.kh}, {v.kPlain, v.vh}} {
+		a := [...]int32{int32(w), int32(n), int32(3 * w), int32(i * w)}
+		c.Dispatch(x.k, g, 0, a[:], v.q.At(0), l.qkvb, v.freq.At(0), v.at.At(0), x.to.At(0))
+	}
+	c.Barrier()
+	aa := [...]int32{0, int32(n), int32(w)}
+	c.Dispatch(v.kAttn, metal.Grid{X: v.heads, Y: ceil(n, 32), Threads: 128}, 32*64*6+3*32*4, aa[:], v.qh.At(0), v.kh.At(0), v.vh.At(0), v.a.At(0))
+	c.Barrier()
+	mul(c, &l.o, n, halved(c, v.kHalf, n, w, v.a.At(0), v.half.At(0)), v.y.At(0))
+	c.Barrier()
+	v.norm(c, v.kAdd, n, v.x, l.ob, l.n2, v.h)
+	c.Barrier()
+	for r := 0; r < n; {
+		// No few rows at the end: the matrices are for many.
+		m := min(visionRows, n-r)
+		if left := n - r - m; left > 0 && left <= smallRows {
+			m -= 8
+		}
+		mul(c, &l.up, m, halved(c, v.kHalf, m, w, v.h.At(r*w*4), v.half.At(0)), v.u.At(0))
+		c.Barrier()
+		a := [...]int32{int32(m * v.ff / 4)}
+		c.Dispatch(v.kGeluB, all(m*v.ff/4, 256), 0, a[:], v.u.At(0), l.upb)
+		c.Barrier()
+		mul(c, &l.down, m, halved(c, v.kHalf, m, v.ff, v.u.At(0), v.half.At(0)), v.y.At(r*w*4))
+		c.Barrier()
+		r += m
+	}
+	v.norm(c, v.kAdd, n, v.x, l.downb, next, v.h)
+	c.Barrier()
+}

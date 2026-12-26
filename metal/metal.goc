@@ -52,6 +52,9 @@ func WorkingSet() int { return int(Cpp.gmWorkingSet()) }
 // MaxBuffer is the largest single buffer.
 func MaxBuffer() int { return int(Cpp.gmMaxBuffer()) }
 
+// NoCache makes reads of a file go past the system's cache.
+func NoCache(fd int) { Cpp.gmNoCache(int32(fd)) }
+
 // Now is a monotonic clock in seconds.
 func Now() float64 { return Cpp.gmNow() }
 

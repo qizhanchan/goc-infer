@@ -1,0 +1,119 @@
+package engine
+
+import (
+	"math"
+	"testing"
+)
+
+func same(l float32) float32 { return l }
+
+// freqsOf picks many times and gives how often each token came.
+func freqsOf(s *const Sampling, l []const float32, recent []const int32) Vec[float64] {
+	v := make(Vec[float64], len(l))
+	const n = 200000
+	for i := range n {
+		v[s.pick(l, same, recent, chance(7, i))] += 1.0 / n
+	}
+	return v
+}
+
+// expect checks frequencies against the weights the tokens should have.
+func expect(t *testing.T, what string, got []const float64, w []const float64) {
+	sum := 0.0
+	for _, x := range w {
+		sum += x
+	}
+	for i, x := range w {
+		if math.Abs(got[i]-x/sum) > 0.005 {
+			t.Errorf("%s: token %d came %.4f of the time, not %.4f", what, i, got[i], x/sum)
+		}
+	}
+}
+
+// padded is w with zeros after it.
+func padded(w []const float64) Vec[float64] {
+	v := make(Vec[float64], 64)
+	for i, x := range w {
+		v[i] = x
+	}
+	return v
+}
+
+func TestPick(t *testing.T) {
+	// Probabilities 0.4 0.05 0.3 0.05 0.2 in one order, 0 far below.
+	p := [...]float64{0.4, 0.05, 0.3, 0.05, 0.2}
+	l := make(Vec[float32], 64)
+	for i := range l {
+		l[i] = -40
+	}
+	for i, x := range p {
+		l[i] = float32(math.Log(x))
+	}
+	base := Sampling{Temp: 1, TopP: 1, Repeat: 1, LastN: 8}
+	none := Vec[int32]{}
+	w := padded(p[:])
+	expect(t, "all", freqsOf(&base, l, none), w)
+	s := base
+	s.TopK = 2
+	w = padded([]const float64{0.4, 0, 0.3})
+	expect(t, "top-k", freqsOf(&s, l, none), w)
+	s = base
+	s.TopP = 0.75
+	w = padded([]const float64{0.4, 0, 0.3, 0, 0.2})
+	expect(t, "top-p", freqsOf(&s, l, none), w)
+	s.TopP = 0.69
+	w = padded([]const float64{0.4, 0, 0.3})
+	expect(t, "top-p less", freqsOf(&s, l, none), w)
+	s = base
+	s.MinP = 0.4
+	w = padded([]const float64{0.4, 0, 0.3, 0, 0.2})
+	expect(t, "min-p", freqsOf(&s, l, none), w)
+	// The temperature comes last: it does not change what top-p keeps.
+	s = base
+	s.Temp, s.TopP = 0.5, 0.69
+	w = padded([]const float64{0.16, 0, 0.09})
+	expect(t, "temperature", freqsOf(&s, l, none), w)
+	// Penalties: a presence of ln 2 halves, a frequency of ln 2 seen twice quarters.
+	s = base
+	s.Presence = math.Ln2
+	r := Vec[int32]{0, 0, 4}
+	w = padded([]const float64{0.2, 0.05, 0.3, 0.05, 0.1})
+	expect(t, "presence", freqsOf(&s, l, r), w)
+	s = base
+	s.Frequency = math.Ln2
+	w = padded([]const float64{0.1, 0.05, 0.3, 0.05, 0.1})
+	expect(t, "frequency", freqsOf(&s, l, r), w)
+	// Repeating multiplies negative logits: p becomes p squared.
+	s = base
+	s.Repeat = 2
+	w = padded([]const float64{0.16, 0.05, 0.3, 0.05, 0.04})
+	expect(t, "repeat", freqsOf(&s, l, r), w)
+	// A penalized token can leave the k best, and another takes its place.
+	s = base
+	s.TopK, s.Presence = 2, 10
+	r = Vec[int32]{0}
+	w = padded([]const float64{0, 0, 0.3, 0, 0.2})
+	expect(t, "top-k of the penalized", freqsOf(&s, l, r), w)
+	s = Greedy()
+	s.Presence, s.LastN = 10, 8
+	if g := s.pick(l, same, r, 0); g != 2 {
+		t.Errorf("greedy with a penalty takes %d", g)
+	}
+}
+
+func TestPickOddLogits(t *testing.T) {
+	nan := float32(math.NaN())
+	l := Vec[float32]{nan, 1, nan, 3}
+	s := Sampling{Temp: 1, TopP: 1, TopK: 1, Repeat: 1}
+	if g := s.pick(l, same, Vec[int32]{}, 0.5); g != 3 {
+		t.Errorf("NaN logits: %d", g)
+	}
+	l = Vec[float32]{nan, nan}
+	s.TopK = 0
+	_ = s.pick(l, same, Vec[int32]{}, 0.5)
+	big := make(Vec[float32], 5000)
+	s.TopK = 40
+	if g := s.pick(big, same, Vec[int32]{}, 0.999999); g != 39 {
+		t.Errorf("equal logits: the 40 lowest ids are kept, not %d", g)
+	}
+}

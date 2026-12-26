@@ -1,0 +1,212 @@
+package engine
+
+import (
+	"cmp"
+	"math"
+	"slices"
+)
+
+// Sampling says how a token is chosen from the logits. The steps and their
+// order are llama.cpp's: penalties, the TopK best, the fewest that together
+// reach TopP, those at least MinP times as likely as the best, and only then
+// the temperature.
+type Sampling struct {
+	Temp      float64 // 0: always the best
+	TopK      int     // 0: all
+	TopP      float64 // 1: all
+	MinP      float64
+	Repeat    float64 // 1: none
+	Presence  float64
+	Frequency float64
+	LastN     int // tokens the penalties look back at
+	Seed      uint64
+}
+
+// Greedy always takes the most likely token.
+func Greedy() Sampling { return Sampling{TopP: 1, Repeat: 1} }
+
+// Usual gives the sampling a model is meant to be used with.
+func (e *const Engine) Usual() Sampling {
+	f := &e.src.file
+	s := Sampling{Temp: 0.8, TopK: 40, TopP: 0.95, MinP: 0.05, Repeat: 1, LastN: 64}
+	switch e.Cfg.Arch {
+	case "muse-glimmer":
+		s.Temp, s.TopK, s.MinP = 1, 64, 0
+	case "qwen4exp":
+		s.Temp, s.TopK, s.MinP = 1, 20, 0
+	case "qwen3", "qwen3moe":
+		s.Temp, s.TopK, s.MinP = 0.6, 20, 0
+	}
+	s.Temp = f.Float("general.sampling.temp", s.Temp)
+	s.TopK = f.Int("general.sampling.top_k", s.TopK)
+	s.TopP = f.Float("general.sampling.top_p", s.TopP)
+	s.MinP = f.Float("general.sampling.min_p", s.MinP)
+	return s
+}
+
+func (s *const Sampling) penalized() bool {
+	return s.LastN > 0 && ((s.Repeat != 1 && s.Repeat > 0) || s.Presence != 0 || s.Frequency != 0)
+}
+
+// plain says that the best logit wins, which the GPU finds by itself.
+func (s *const Sampling) plain() bool { return s.Temp <= 0 && !s.penalized() }
+
+// chance is a number in [0, 1) that depends on the seed and the position
+// alone, so that a reply does not depend on how its tokens were found.
+func chance(seed uint64, pos int) float64 {
+	x := seed*0x9e3779b97f4a7c15 + uint64(pos)*0xd1342543de82ef95 + 0x2545f4914f6cdd1d
+	for range 2 {
+		x = (x ^ x>>30) * 0xbf58476d1ce4e5b9
+		x = (x ^ x>>27) * 0x94d049bb133111eb
+		x ^= x >> 31
+	}
+	return float64(x>>11) / (1 << 53)
+}
+
+type cand struct {
+	l  float32
+	id int32
+}
+
+func before(a cand, b cand) int {
+	if c := cmp.Compare(b.l, a.l); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.id, b.id)
+}
+
+// top gives the k best logits, best first.
+func top(l []const float32, k int) Vec[cand] {
+	v := make(Vec[cand], 0, 2*k)
+	least := float32(math.Inf(-1))
+	for i, x := range l {
+		if !(x > least) {
+			continue
+		}
+		v = append(v, cand{x, int32(i)})
+		if len(v) == 2*k {
+			slices.SortFunc(v[:], before)
+			v.Truncate(k)
+			least = v[k-1].l
+		}
+	}
+	slices.SortFunc(v[:], before)
+	if len(v) > k {
+		v.Truncate(k)
+	}
+	return v
+}
+
+// pick chooses a token. l are the raw logits, which final, a function that
+// never falls, turns into the model's; recent are the newest tokens; u is a
+// chance.
+func (s *const Sampling) pick(l []const float32, final func(l float32) float32, recent []const int32, u float64) int32 {
+	n := len(l)
+	k := s.TopK
+	if k <= 0 || k > n {
+		k = n
+	}
+	if s.Temp <= 0 {
+		k = 1
+	}
+	count := map[int32]int{}
+	if s.penalized() {
+		for _, t := range recent[max(0, len(recent)-s.LastN):] {
+			if t >= 0 && int(t) < n {
+				count[t]++
+			}
+		}
+	}
+	// A penalty moves only the tokens it is for: the k best afterwards are
+	// among these and the k best of the others.
+	v := Vec[cand]{}
+	if k+len(count) < n/8 {
+		v = top(l, k+len(count))
+	} else {
+		v = make(Vec[cand], 0, n)
+		for i, x := range l {
+			if x == x {
+				v = append(v, cand{x, int32(i)})
+			}
+		}
+	}
+	if len(count) > 0 {
+		v = slices.DeleteFunc(move v, func(c cand) bool { return &count[c.id] != nil })
+	}
+	for i := range v {
+		v[i].l = final(v[i].l)
+	}
+	for t, c := range count {
+		x := final(l[t])
+		if s.Repeat != 1 && s.Repeat > 0 {
+			if x <= 0 {
+				x *= float32(s.Repeat)
+			} else {
+				x /= float32(s.Repeat)
+			}
+		}
+		x -= float32(float64(c)*s.Frequency + s.Presence)
+		if x == x {
+			v = append(v, cand{x, t})
+		}
+	}
+	if len(v) == 0 {
+		return 0 // no logit is a number
+	}
+	best := v[0]
+	for _, c := range v {
+		if before(c, best) < 0 {
+			best = c
+		}
+	}
+	if s.Temp <= 0 {
+		return best.id
+	}
+	if len(count) > 0 || len(v) > k {
+		slices.SortFunc(v[:], before)
+		v.Truncate(min(k, len(v)))
+	}
+	if s.TopP < 1 {
+		sum := 0.0
+		for _, c := range v {
+			sum += math.Exp(float64(c.l - best.l))
+		}
+		// Sorting everything is slow, and what is far below the best rarely
+		// matters.
+		for _, gap := range [...]float32{12, float32(math.Inf(1))} {
+			w := Vec[cand]{}
+			for _, c := range v {
+				if c.l >= best.l-gap {
+					w = append(w, c)
+				}
+			}
+			slices.SortFunc(w[:], before)
+			have, m := 0.0, 0
+			for m < len(w) && (m == 0 || have < s.TopP*sum) {
+				have += math.Exp(float64(w[m].l - best.l))
+				m++
+			}
+			if have >= s.TopP*sum || len(w) == len(v) {
+				w.Truncate(m)
+				v = move w
+				break
+			}
+		}
+	}
+	if s.MinP > 0 {
+		least := best.l + float32(math.Log(s.MinP))
+		v = slices.DeleteFunc(move v, func(c cand) bool { return c.l < least })
+	}
+	sum := 0.0
+	for _, c := range v {
+		sum += math.Exp(float64(c.l-best.l) / s.Temp)
+	}
+	at := u * sum
+	for _, c := range v {
+		at -= math.Exp(float64(c.l-best.l) / s.Temp)
+		if at < 0 {
+			return c.id
+		}
+	}
+	return best.id
+}

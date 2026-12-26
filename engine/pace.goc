@@ -1,0 +1,156 @@
+package engine
+
+import (
+	"fmt"
+	"math"
+	"os"
+)
+
+// A pace decides how much to guess. What a step costs depends on the number
+// of its rows, on the machine and on its temperature, so it is measured all
+// the time. What a guess is worth comes from the draft's confidence.
+type pace struct {
+	cost   [6]float64 // seconds of a step, by class of row count; 0 before the first
+	guess  float64    // seconds of a draft
+	gain   float64    // tokens per token of plain decoding in the same time, lately
+	rate   float64    // tokens per second, lately
+	skip   int        // plain steps left before the next draft
+	bias   float64    // how much easier than usual this text is to guess, in logits
+	conf   [32]float32
+	trace  bool
+	plain  bool // the confidence is a probability already
+	flat   bool // reading from the SSD takes the time, whatever the number of rows
+}
+
+func newPace(flat bool) pace { return pace{gain: 1.3, flat: flat, trace: os.Getenv("GOC_INFER_PACE") != ""} }
+
+func class(rows int) int {
+	switch {
+	case rows <= 4:
+		return rows - 1
+	case rows <= 8:
+		return 4
+	}
+	return 5
+}
+
+func (p *const pace) step(rows int) float64 {
+	// Relative to one row, until measured.
+	rel := [...]float64{1, 1.04, 1.25, 1.5, 1.65, 1.75}
+	if p.plain {
+		// Experts differ by row.
+		rel = [...]float64{1, 1.4, 1.8, 2.4, 3, 3.1}
+	}
+	if p.flat {
+		rel = [...]float64{1, 1, 1.01, 1.02, 1.02, 1.03}
+	}
+	k := class(rows)
+	if p.cost[k] > 0 {
+		return p.cost[k]
+	}
+	for i := range rel {
+		if p.cost[i] > 0 {
+			return p.cost[i] / rel[i] * rel[k]
+		}
+	}
+	return rel[k]
+}
+
+func (p *pace) draft() bool {
+	if p.skip > 0 {
+		p.skip--
+		return false
+	}
+	return true
+}
+
+// The selector's confidence is not a probability. This is how often guesses
+// held, at these confidences, over 1400 tokens of code, prose in two
+// languages, JSON and arithmetic: for the first guess and for later ones.
+var (
+	confAt    = [...]float64{0.05, 0.10, 0.15, 0.20, 0.27, 0.35, 0.45, 0.60, 0.80, 1.00}
+	heldFirst = [...]float64{0.20, 0.29, 0.51, 0.74, 0.86, 0.95, 0.97, 0.98, 0.98, 0.98}
+	heldLater = [...]float64{0.12, 0.22, 0.43, 0.57, 0.61, 0.69, 0.81, 0.88, 0.94, 0.94}
+)
+
+// holds gives the chance that the guess at position i is right if those
+// before it are.
+func (p *const pace) holds(i int, conf float32) float64 {
+	if p.plain {
+		q := min(max(float64(conf), 0.02), 0.98)
+		return 1 / (1 + math.Exp(-math.Log(q/(1-q))-p.bias))
+	}
+	t := heldLater
+	if i == 0 {
+		t = heldFirst
+	}
+	c := min(max(float64(conf), confAt[0]), 1)
+	k := 1
+	for k < len(confAt)-1 && c > confAt[k] {
+		k++
+	}
+	q := t[k-1] + (t[k]-t[k-1])*(c-confAt[k-1])/(confAt[k]-confAt[k-1])
+	return 1 / (1 + math.Exp(-math.Log(q/(1-q))-p.bias))
+}
+
+func blend(x *float64, v float64, a float64) {
+	if *x == 0 {
+		*x = v
+	}
+	*x += (v - *x) * a
+}
+
+// worth says whether one more guess after m that hold with this chance is
+// likely to pay for its own time and that of its row.
+func (p *const pace) worth(hope float64, m int, seconds float64) bool {
+	rate := max(p.rate, 1/p.step(1))
+	return hope*0.8 > rate*(seconds+max(0, p.step(m+2)-p.step(m+1)))
+}
+
+// length gives how many of the guesses to check.
+func (p *pace) length(conf []const float32, seconds float64) int {
+	blend(&p.guess, seconds, 0.2)
+	for i, c := range conf {
+		p.conf[i] = c
+	}
+	// The draft is paid for: a longer check must earn its time at the usual rate.
+	rate := max(p.rate, 1/p.step(1))
+	best, most := 0, 1-rate*p.step(1)
+	hold, sum, top := 1.0, 1.0, 1.0
+	for i, c := range conf {
+		hold *= p.holds(i, c)
+		if i > 0 {
+			hold *= 0.9 // doubts come in runs
+		}
+		sum += hold
+		if v := sum - rate*p.step(i+2); v > most {
+			best, most, top = i+1, v, sum
+		}
+	}
+	blend(&p.gain, top*p.step(1)/(p.guess+p.step(best+1)), 0.25)
+	if p.gain < 1 {
+		p.skip = 4
+		p.gain = 1.02 // the next draft decides
+	}
+	return best
+}
+
+func (p *pace) learn(m int, ok int, seconds float64) {
+	blend(&p.cost[class(m+1)], seconds, 0.2)
+	all := seconds
+	if m > 0 {
+		all += p.guess
+	}
+	blend(&p.rate, float64(ok+1)/all, 0.03)
+	for i := 0; i <= ok && i < m; i++ {
+		hit := 0.0
+		if i < ok {
+			hit = 1
+		}
+		p.bias = min(1.5, max(-1.5, p.bias+0.15*(hit-p.holds(i, p.conf[i]))))
+	}
+	if p.trace {
+		w := os.Stderr()
+		fmt.Fprintf(&w, "[%d/%d first %.2f, %.0f ms, draft %.0f, bias %.2f, gain %.2f]\n", ok, m, p.conf[0], seconds*1e3, p.guess*1e3, p.bias, p.gain)
+	}
+}

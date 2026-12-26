@@ -1,0 +1,251 @@
+// Package chat holds conversations with a model: messages in, a reply out.
+package chat
+
+import (
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+
+	"github.com/qizhanchan/goc-infer/engine"
+	"github.com/qizhanchan/goc-infer/picture"
+	"github.com/qizhanchan/goc-infer/token"
+)
+
+// A Model is an engine and what it takes to talk to it.
+type Model struct {
+	E    engine.Engine
+	T    token.Tokenizer
+	eyes ?Box[engine.Vision]
+	seen Vec[engine.Image] // the pictures of late, newest last
+}
+
+const keepPictures = 8
+
+// Load opens a model and, unless vision is empty, the encoder that lets it
+// see pictures, each as at most most tokens.
+func Load(path string, vision string, most int, opt engine.Options) (Model, error) {
+	e, err := engine.Load(path, opt)
+	if err != nil {
+		return _, err
+	}
+	t, err := e.Tokenizer()
+	if err != nil {
+		return _, err
+	}
+	m := Model{E: move e, T: move t}
+	if vision != "" {
+		v, err := engine.LoadVision(vision, most)
+		if err != nil {
+			return _, err
+		}
+		if v.Dim != m.E.Cfg.Dim {
+			return _, errors.New("chat: the vision encoder is for another model")
+		}
+		m.eyes = Box(move v)
+	}
+	return m, nil
+}
+
+// look gives the embeddings of a picture, its place in the prompt aside.
+func (m *Model) look(file []const byte) (engine.Image, error) {
+	if m.eyes == nil {
+		return _, errors.New("chat: this model was loaded without its vision encoder")
+	}
+	sum := sha256.Sum256(file)
+	key := string(sum[:])
+	for i := range m.seen {
+		if m.seen[i].Key == key {
+			x := m.seen.Remove(i)
+			m.seen = append(m.seen, x)
+			return x, nil
+		}
+	}
+	p, err := picture.Decode(file)
+	if err != nil {
+		return _, err
+	}
+	q := m.eyes.Scale(&p)
+	rows, err := m.eyes.Encode(q.Pix, q.W, q.H)
+	if err != nil {
+		return _, err
+	}
+	x := engine.Image{N: len(rows) / m.eyes.Dim, Wide: q.W / m.eyes.Cell(), Key: key, Rows: sync.NewRef(move rows)}
+	if len(m.seen) >= keepPictures {
+		_ = m.seen.Remove(0)
+	}
+	m.seen = append(m.seen, x)
+	return x, nil
+}
+
+// A Part of a message is text or a picture, a file's bytes.
+type Part struct {
+	Text    string
+	Picture Vec[byte]
+}
+
+// A Message is one turn. Thought is the reasoning before an assistant's reply.
+type Message struct {
+	Role    string // system, user or assistant
+	Thought string
+	Parts   Vec[Part]
+}
+
+// Say makes a message of text.
+func Say(role string, text string) Message { return Message{Role: role, Parts: {Part{Text: text}}} }
+
+// A Request is a conversation that waits for a reply, or a text to continue.
+type Request struct {
+	Messages Vec[Message]
+	Text     string // continued as it is when there are no messages
+	Style    token.Style
+	Sampling engine.Sampling
+	Most     int         // tokens; 0 for as many as fit
+	Stop     Vec[string] // the answer ends before any of these
+}
+
+// Why a reply ended.
+type End string
+
+const (
+	Stopped   End = "stop"
+	TooLong   End = "length"
+	Abandoned End = "abandoned"
+)
+
+// A Result says how a reply went.
+type Result struct {
+	engine.Stats
+	End End
+}
+
+// A stopper holds back text that may be the start of a stop string.
+type stopper struct {
+	stops []const string
+	held  string
+	hit   bool
+}
+
+// pass takes more text and gives what may be shown.
+func (s *stopper) pass(x string) string {
+	if s.hit {
+		return ""
+	}
+	s.held += x
+	cut := len(s.held)
+	for _, p := range s.stops {
+		if i := strings.Index(s.held, p); p != "" && i >= 0 && i < cut {
+			cut, s.hit = i, true
+		}
+	}
+	if !s.hit {
+		for _, p := range s.stops {
+			for n := min(len(p)-1, len(s.held)); n > 0; n-- {
+				if strings.HasSuffix(s.held, p[:n]) {
+					cut = min(cut, len(s.held)-n)
+					break
+				}
+			}
+		}
+	}
+	out := s.held[:cut]
+	s.held = s.held[cut:]
+	return out
+}
+
+// prompt turns a request into tokens.
+func (m *Model) prompt(r *const Request) (engine.Prompt, error) {
+	if len(r.Messages) == 0 {
+		ids, err := m.T.Encode(r.Text, false)
+		if err != nil {
+			return _, err
+		}
+		if m.T.AddBOS && m.T.BOS >= 0 {
+			ids.Insert(0, m.T.BOS)
+		}
+		return engine.Prompt{Tokens: move ids}, nil
+	}
+	ms := Vec[token.Message]{}
+	pics := Vec[engine.Image]{}
+	for i := range r.Messages {
+		x := &r.Messages[i]
+		y := token.Message{Role: x.Role, Thought: x.Thought}
+		for k := range x.Parts {
+			p := &x.Parts[k]
+			if len(p.Picture) > 0 {
+				x, err := m.look(p.Picture)
+				if err != nil {
+					return _, err
+				}
+				y.Parts = append(y.Parts, token.Part{Image: x.N})
+				pics = append(pics, x)
+				continue
+			}
+			y.Parts = append(y.Parts, token.Part{Text: p.Text})
+		}
+		ms = append(ms, move y)
+	}
+	c, err := m.T.Chat(m.E.Cfg.Arch, ms, r.Style)
+	if err != nil {
+		return _, err
+	}
+	for i, at := range c.Images {
+		pics[i].At = at
+	}
+	return engine.Prompt{Tokens: move c.Tokens, Images: move pics}, nil
+}
+
+// Reply answers a request. It calls f with each new piece of the model's
+// thoughts and of its answer; f returning false abandons the reply.
+func (m *Model) Reply(r *const Request, f func(thought string, text string) bool) (Result, error) {
+	p, err := m.prompt(r)
+	if err != nil {
+		return _, err
+	}
+	if len(p.Tokens) == 0 {
+		return _, errors.New("chat: there is nothing to reply to")
+	}
+	most := r.Most
+	if most <= 0 {
+		most = m.E.Opt.Context
+	}
+	if len(p.Tokens) >= m.E.Opt.Context {
+		return _, fmt.Errorf("chat: %d tokens do not fit a context of %d", len(p.Tokens), m.E.Opt.Context)
+	}
+	end := TooLong
+	arch := m.E.Cfg.Arch
+	if len(r.Messages) == 0 {
+		arch = ""
+	}
+	e, t := &m.E, &m.T
+	l := t.Listen(arch)
+	if arch == "qwen4exp" {
+		l.Hear(p.Tokens[len(p.Tokens)-1]) // says whether the reply starts with thoughts
+	}
+	st := stopper{stops: r.Stop[:]}
+	s, err := e.Generate(&p, most, &r.Sampling, func(id int32) bool {
+		if t.End(id) {
+			end = Stopped
+			return false
+		}
+		a, b := l.Hear(id)
+		b = st.pass(b)
+		if (a != "" || b != "") && !f(a, b) {
+			end = Abandoned
+			return false
+		}
+		if st.hit {
+			end = Stopped
+			return false
+		}
+		return true
+	})
+	if err != nil {
+		return _, err
+	}
+	if st.held != "" && !st.hit && end != Abandoned {
+		f("", st.held)
+	}
+	return Result{Stats: s, End: end}, nil
+}

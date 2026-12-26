@@ -1,0 +1,258 @@
+package ollama
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+
+	"github.com/qizhanchan/goc-infer/gguf"
+)
+
+// The vision encoder goes to a file of its own, which llama.cpp calls mmproj
+// and can read too. GGUF has no type for blocks of 8-bit floats with a scale,
+// so those matrices become BF16, which holds every such number exactly; the
+// NVFP4 ones are rounded to it.
+
+type visionConfig struct {
+	Dim     int     `json:"hidden_size"`
+	FF      int     `json:"intermediate_size"`
+	Layers  int     `json:"num_hidden_layers"`
+	Heads   int     `json:"num_attention_heads"`
+	Patch   int     `json:"patch_size"`
+	Frames  int     `json:"patch_temporal"`
+	Merge   int     `json:"merge_size"`
+	PosH    int     `json:"pos_emb_height"`
+	PosW    int     `json:"pos_emb_width"`
+	Eps     float64 `json:"layer_norm_eps"`
+	IJ      bool    `json:"use_ij_pos_encoding"`
+}
+
+type kind int
+
+const (
+	plainF32 kind = iota // from BF16
+	plainBF16
+	fromMXFP8
+	fromNVFP4
+)
+
+type look struct {
+	out, in    string
+	kind       kind
+	cols, rows int
+	head       int // rows are rotary pairs of heads of this size, to rearrange
+	skip       int // numbers of each row to leave out before, for parts of a tensor
+	full       int // numbers of a row of the source, when only a part is taken
+}
+
+func put16(out []byte, i int, f float32) {
+	// To even, as conversions of BF16 round.
+	b := math.Float32bits(f)
+	b += 0x7fff + b>>16&1
+	out[2*i], out[2*i+1] = byte(b>>16), byte(b>>24)
+}
+
+func e4m3(c byte) float32 {
+	e, m := int(c>>3&15), float64(c&7)/8
+	v := m * math.Pow(2, -6)
+	if e > 0 {
+		v = (1 + m) * math.Pow(2, float64(e-7))
+	}
+	if c&0x80 != 0 {
+		v = -v
+	}
+	return float32(v)
+}
+
+func (m *const Model) look(j *const look) (Vec[byte], error) {
+	t, err := m.tensor(j.in)
+	if err != nil {
+		return _, err
+	}
+	w, err := t.part(j.in)
+	if err != nil {
+		return _, err
+	}
+	n := j.cols * j.rows
+	switch j.kind {
+	case plainF32:
+		full := max(j.full, j.cols)
+		if len(w) != full*j.rows*2 {
+			return _, fmt.Errorf("ollama: %s has an unexpected size", j.in)
+		}
+		out := make(Vec[byte], n*4)
+		for r := range j.rows {
+			for c := range j.cols {
+				from := r*full + j.skip + c
+				if j.rows == 1 && j.head > 0 {
+					from = permuted(c, j.head)
+				}
+				o := (r*j.cols + c) * 4
+				out[o+2], out[o+3] = w[from*2], w[from*2+1]
+			}
+		}
+		return out, nil
+	case plainBF16:
+		return m.raw(j.in, n*2)
+	case fromMXFP8:
+		s, err := t.part(j.in + ".scale")
+		if err != nil {
+			return _, err
+		}
+		if len(w) != n || len(s) != n/32 {
+			return _, fmt.Errorf("ollama: %s is not a %d×%d MXFP8 matrix", j.in, j.rows, j.cols)
+		}
+		var code [256]float32
+		var scale [256]float32
+		for i := range 256 {
+			code[i] = e4m3(byte(i))
+			scale[i] = float32(math.Pow(2, float64(i-127)))
+		}
+		out := make(Vec[byte], n*2)
+		for r := range j.rows {
+			from := permuted(r, j.head) * j.cols
+			for c := range j.cols {
+				put16(out[:], r*j.cols+c, code[w[from+c]]*scale[s[(from+c)/32]])
+			}
+		}
+		return out, nil
+	}
+	b, g, err := m.nvfp4(j.in, j.rows, j.cols, j.head)
+	if err != nil {
+		return _, err
+	}
+	code := [8]float32{0, 0.5, 1, 1.5, 2, 3, 4, 6}
+	out := make(Vec[byte], n*2)
+	for p := 0; p < len(b)/36; p++ {
+		for k := range 4 {
+			s := e4m3(b[p*36+k]) * g
+			for i := range 16 {
+				q := b[p*36+4+k*8+i&7]
+				if i >= 8 {
+					q >>= 4
+				}
+				v := code[q&7] * s
+				if q&8 != 0 {
+					v = -v
+				}
+				put16(out[:], p*64+k*16+i, v)
+			}
+		}
+	}
+	return out, nil
+}
+
+// ConvertVision writes the vision encoder to path.
+func (m *const Model) ConvertVision(path string) error {
+	if m.gguf != "" {
+		return link(m.vision, path)
+	}
+	b, err := m.read("config.json")
+	if err != nil {
+		return err
+	}
+	var all config
+	if err := json.Unmarshal(b, &all); err != nil {
+		return err
+	}
+	v, t := &all.Vision, &all.Text
+	if len(all.Architectures) == 0 || all.Architectures[0] != "MuseGlimmerForConditionalGeneration" || !v.IJ || v.Frames != 2 || v.Heads <= 0 {
+		return errors.New("ollama: only the vision encoder of Muse Glimmer 1.5 can be converted")
+	}
+	var w gguf.Writer
+	w.Str("general.architecture", "clip")
+	w.Str("general.type", "mmproj")
+	w.Str("general.name", "Muse Glimmer 1.5")
+	w.U32("general.quantization_version", 2)
+	w.U32("general.file_type", 32) // mostly BF16
+	w.Str("clip.projector_type", "muse-glimmer-1.5")
+	w.Bool("clip.has_vision_encoder", true)
+	w.Bool("clip.use_gelu", true)
+	w.U32("clip.vision.projection_dim", t.Dim)
+	w.U32("clip.vision.image_size", v.PosH*v.Patch*v.Merge)
+	w.U32("clip.vision.patch_size", v.Patch)
+	w.U32("clip.vision.embedding_length", v.Dim)
+	w.U32("clip.vision.feed_forward_length", v.FF)
+	w.U32("clip.vision.block_count", v.Layers)
+	w.U32("clip.vision.attention.head_count", v.Heads)
+	w.F32("clip.vision.attention.layer_norm_epsilon", v.Eps)
+	w.U32("clip.vision.spatial_merge_size", v.Merge)
+	half := [...]float32{0.5, 0.5, 0.5}
+	w.F32s("clip.vision.image_mean", half[:])
+	w.F32s("clip.vision.image_std", half[:])
+
+	const tower = "model.vision_tower."
+	px := 3 * v.Patch * v.Patch
+	hd := v.Dim / v.Heads
+	inner := 4096 // of the adapter
+	js := Vec[look]{
+		{out: "v.patch_embd.weight", in: tower + "patch_embedder.patch_embedding.weight", cols: px, rows: v.Dim, full: 2 * px},
+		{out: "v.patch_embd.weight.1", in: tower + "patch_embedder.patch_embedding.weight", cols: px, rows: v.Dim, full: 2 * px, skip: px},
+		{out: "v.position_embd.weight", in: tower + "patch_embedder.position_embedding_table.weight", cols: v.Dim, rows: v.PosH * v.PosW},
+		{out: "v.pre_ln.weight", in: tower + "ln_pre.weight", cols: v.Dim, rows: 1},
+		{out: "v.pre_ln.bias", in: tower + "ln_pre.bias", cols: v.Dim, rows: 1},
+		{out: "v.post_ln.weight", in: tower + "ln_post.weight", cols: v.Dim, rows: 1},
+		{out: "v.post_ln.bias", in: tower + "ln_post.bias", cols: v.Dim, rows: 1},
+		{out: "mm.0.weight", in: "model.vision_adapter.fc1.weight", kind: plainBF16, cols: v.Dim * v.Merge * v.Merge, rows: inner},
+		{out: "mm.1.weight", in: "model.vision_adapter.fc2.weight", kind: plainBF16, cols: inner, rows: inner},
+		{out: "mm.2.weight", in: "model.vision_projection.weight", kind: plainBF16, cols: inner, rows: t.Dim},
+	}
+	for i := range v.Layers {
+		o := fmt.Sprintf("v.blk.%d.", i)
+		n := fmt.Sprintf("%slayers.%d.", tower, i)
+		for _, x := range [...]struct {
+			out, in string
+			kind    kind
+			cols    int
+			rows    int
+			head    int
+		}{
+			{"ln1", "norm1", plainF32, 0, v.Dim, 0},
+			{"attn_q", "attn.q_proj", fromMXFP8, v.Dim, v.Dim, hd},
+			{"attn_k", "attn.k_proj", fromMXFP8, v.Dim, v.Dim, hd},
+			{"attn_v", "attn.v_proj", fromMXFP8, v.Dim, v.Dim, 0},
+			{"attn_out", "attn.proj", fromMXFP8, v.Dim, v.Dim, 0},
+			{"ln2", "norm2", plainF32, 0, v.Dim, 0},
+			{"ffn_up", "mlp.fc1", fromNVFP4, v.Dim, v.FF, 0},
+			{"ffn_down", "mlp.fc2", fromMXFP8, v.FF, v.Dim, 0},
+		} {
+			if x.cols == 0 {
+				js = append(js, look{out: o + x.out + ".weight", in: n + x.in + ".weight", cols: x.rows, rows: 1})
+			} else {
+				js = append(js, look{out: o + x.out + ".weight", in: n + x.in + ".weight", kind: x.kind, cols: x.cols, rows: x.rows, head: x.head})
+			}
+			js = append(js, look{out: o + x.out + ".bias", in: n + x.in + ".bias", cols: x.rows, rows: 1, head: x.head})
+		}
+	}
+	for i := range js {
+		j := &js[i]
+		ty := gguf.BF16
+		if j.kind == plainF32 {
+			ty = gguf.F32
+		}
+		if j.full > 0 {
+			w.Tensor(j.out, ty, v.Patch, v.Patch, 3, j.rows)
+		} else if j.rows > 1 {
+			w.Tensor(j.out, ty, j.cols, j.rows)
+		} else {
+			w.Tensor(j.out, ty, j.cols)
+		}
+	}
+	if err := w.Create(path); err != nil {
+		return err
+	}
+	for i := range js {
+		if i%100 == 0 {
+			fmt.Printf("%s: %d of %d tensors\n", path, i, len(js))
+		}
+		b, err := m.look(&js[i])
+		if err != nil {
+			return err
+		}
+		if err := w.Data(js[i].out, b); err != nil {
+			return err
+		}
+	}
+	return w.Close()
+}

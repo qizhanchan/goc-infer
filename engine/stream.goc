@@ -1,0 +1,326 @@
+package engine
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"thread"
+	"time"
+
+	"github.com/qizhanchan/goc-infer/metal"
+)
+
+// A model larger than the memory it may use keeps some layers on the SSD.
+// Those layers, spread evenly over the model, take turns in a few slots of
+// memory. The order in which they are needed never changes, so the readers
+// simply go round and round, always one slot or more ahead of the GPU.
+//
+// The file is read past the system's cache: a cache that drops the oldest
+// page never holds the next one of such a cycle, and it would take memory
+// that pinned layers use better.
+
+unsafe @extern("pread")
+unsafe func cpread(fd int32, b unsafe.Ptr[byte], n uint, off int64) int
+
+const (
+	slots     = 3
+	chunk     = 4 << 20
+	pageSize  = 16384
+	readers   = 4
+)
+
+// A region is a part of the file that is in memory: buf holds the file from
+// from, a page boundary, but only the tensors in [lo, hi) are meant.
+type region struct {
+	lo, hi int
+	from   int
+	buf    metal.Buffer
+}
+
+// has says whether the byte at off of the file is there for the GPU.
+func (s *const source) has(off int) bool {
+	for _, r := range s.regions {
+		if off >= r.lo && off < r.hi {
+			return true
+		}
+	}
+	return len(s.regions) == 0
+}
+
+// at gives where it is.
+func (s *const source) at(off int) metal.Slot {
+	if len(s.regions) == 0 {
+		return s.w.At(off)
+	}
+	for _, r := range s.regions {
+		if off >= r.lo && off < r.hi {
+			return r.buf.At(off - r.from)
+		}
+	}
+	return metal.Slot{}
+}
+
+unsafe @extern("memcpy")
+unsafe func cmemcpy(to unsafe.Ptr[byte], from unsafe.Ptr[byte], n uint) unsafe.Ptr[byte]
+
+func readAll(fd int32, to uintptr, n int, off int) bool {
+	for n > 0 {
+		m := unsafe(cpread(fd, unsafe.FromAddr[byte](to), uint(n), int64(off)))
+		if m <= 0 {
+			return false
+		}
+		to += uintptr(m)
+		n -= m
+		off += m
+	}
+	return true
+}
+
+type pump struct {
+	fd     int32
+	from   Vec[int] // where each streamed layer starts in the file
+	bytes  Vec[int]
+	slot   [slots]uintptr
+	chunks int // of the largest layer
+	next   atomic.Int64 // chunk to read, counted from the start of time
+	used   atomic.Int64 // layers the GPU is done with
+	filled [slots]atomic.Int64
+	failed atomic.Bool
+	quit   atomic.Bool
+	busy   atomic.Int64 // running readers
+}
+
+func pumpChunks(p *const pump) {
+	for {
+		c := int(p.next.Add(1)) - 1
+		seq, part := c/p.chunks, c%p.chunks
+		for seq >= int(p.used.Load())+slots {
+			if p.quit.Load() {
+				p.busy.Add(-1)
+				return
+			}
+			time.Sleep(50 * time.Microsecond)
+		}
+		l := seq % len(p.from)
+		n := min(chunk, p.bytes[l]-part*chunk)
+		if n > 0 && !readAll(p.fd, p.slot[seq%slots]+uintptr(part*chunk), n, p.from[l]+part*chunk) {
+			p.failed.Store(true)
+		}
+		p.filled[seq%slots].Add(1)
+	}
+}
+
+// A stream feeds the streamed layers of a model.
+type stream struct {
+	file os.File
+	p    sync.Ref[pump]
+	seq  atomic.Int64 // of the next layer to be used
+	read atomic.Int64 // bytes read for the GPU so far
+}
+
+drop (s *stream) {
+	p := s.p.Get()
+	p.quit.Store(true)
+	for p.busy.Load() > 0 {
+		time.Sleep(100 * time.Microsecond)
+	}
+}
+
+// ready waits until the next streamed layer is in its slot.
+func (s *const stream) ready() error {
+	p := s.p.Get()
+	seq := int(s.seq.Load())
+	for int(p.filled[seq%slots].Load()) < p.chunks {
+		time.Sleep(20 * time.Microsecond)
+	}
+	if p.failed.Load() {
+		return errors.New("engine: reading the model failed")
+	}
+	s.read.Add(int64(p.bytes[seq%len(p.from)]))
+	return nil
+}
+
+// done gives the slot of the layer back.
+func (s *const stream) done() {
+	p := s.p.Get()
+	p.filled[int(s.seq.Add(1)-1)%slots].Store(0)
+	p.used.Add(1)
+}
+
+func alignUp(n int) int { return (n + pageSize - 1) / pageSize * pageSize }
+
+type load struct {
+	to      uintptr
+	n, from int
+}
+
+// pin makes room for the bytes from lo to hi of the file and lists what to read.
+func pin(parts *Vec[region], loads *Vec[load], lo int, hi int) error {
+	a, z := lo/pageSize*pageSize, alignUp(hi)
+	b, err := metal.NewBuffer(z - a)
+	if err != nil {
+		return err
+	}
+	*parts = append(*parts, region{lo: lo, hi: hi, from: a, buf: b})
+	for o := a; o < z; o += chunk {
+		*loads = append(*loads, load{to: b.Addr() + uintptr(o-a), n: min(chunk, z-o), from: o})
+	}
+	return nil
+}
+
+// readIn reads parts of a file that ends at end, several at once.
+func readIn(fd int32, loads []const load, end int) error {
+	var bad atomic.Bool
+	var next atomic.Int64
+	thread.Parallel(min(8, len(loads)), func(t int) {
+		for k := int(next.Add(1)) - 1; k < len(loads); k = int(next.Add(1)) - 1 {
+			l := loads[k]
+			if n := min(l.n, end-l.from); n > 0 && !readAll(fd, l.to, n, l.from) {
+				bad.Store(true)
+			}
+		}
+	})
+	if bad.Load() {
+		return errors.New("engine: reading the model failed")
+	}
+	return nil
+}
+
+// layerOf gives the number in names like blk.12.attn_q.weight, or -1.
+func layerOf(name string) int {
+	if !strings.HasPrefix(name, "blk.") {
+		return -1
+	}
+	i := 0
+	for _, ch := range name[4:] {
+		if ch < '0' || ch > '9' {
+			break
+		}
+		i = i*10 + int(ch-'0')
+	}
+	return i
+}
+
+// place decides what stays in memory, which may take at most budget bytes,
+// and loads it. A model that fits is used straight from the mapped file.
+func (e *Engine) place(budget int) error {
+	c := e.Cfg
+	if c.Arch == "qwen4exp" {
+		return e.placeQwen4(budget)
+	}
+	from, to := make(Vec[int], c.Layers), make(Vec[int], c.Layers)
+	rest := Vec[string]{}
+	fixed := 0
+	tied := &e.src.file.Tensors["output.weight"] == nil
+	for name, t := range e.src.file.Tensors {
+		if !strings.HasPrefix(name, "blk.") {
+			if name != "token_embd.weight" || tied {
+				rest = append(rest, name)
+				fixed += alignUp(t.Bytes) + pageSize
+			}
+			continue
+		}
+		i := layerOf(name)
+		if i >= c.Layers {
+			return fmt.Errorf("engine: tensor %s is of no layer", name)
+		}
+		if to[i] == 0 || t.Off < from[i] {
+			from[i] = t.Off
+		}
+		to[i] = max(to[i], t.Off+t.Bytes)
+	}
+	size, sum := 0, 0
+	lo, hi := slices.Clone(from), slices.Clone(to)
+	for i := range c.Layers {
+		from[i] = from[i] / pageSize * pageSize
+		to[i] = alignUp(to[i])
+		size = max(size, to[i]-from[i])
+		sum += to[i] - from[i]
+	}
+	if budget <= 0 || fixed+sum <= budget {
+		w, err := unsafe(metal.Wrap(e.src.file.Addr(), e.src.file.Mapped()))
+		if err != nil {
+			return err
+		}
+		e.src.w = w
+		return nil
+	}
+	if c.Experts > 0 {
+		return e.placeExperts(budget)
+	}
+	if size > 2*(sum/c.Layers+pageSize) {
+		return errors.New("engine: the layers of this file are not each in one piece, so they cannot be read one by one")
+	}
+	keep := (budget - fixed - slots*size) / size
+	if keep < 0 {
+		return fmt.Errorf("engine: this model needs at least %d MB", (fixed+slots*size)>>20+1)
+	}
+	// The slots are taken in turn, so their number divides that of the layers.
+	n := min(c.Layers/slots*slots, ceil(c.Layers-keep, slots)*slots)
+	f, err := os.Open(e.src.path)
+	if err != nil {
+		return err
+	}
+	fd := int32(f.Fd())
+	metal.NoCache(int(fd))
+	p := pump{fd: fd, chunks: ceil(size, chunk)}
+	ring := Vec[metal.Buffer]{}
+	for i := range slots {
+		b, err := metal.NewBuffer(size)
+		if err != nil {
+			return err
+		}
+		p.slot[i] = b.Addr()
+		ring = append(ring, b)
+	}
+	loads := Vec[load]{}
+	parts := Vec[region]{}
+	streamed := make(Vec[bool], c.Layers)
+	rings := Vec[region]{}
+	k := 0
+	for i := range c.Layers {
+		if (i+1)*n/c.Layers > i*n/c.Layers {
+			streamed[i] = true
+			// The layer before ends with this layer's first norm, so that one
+			// stays. at finds it here before it finds the slot.
+			t := &e.src.file.Tensors[fmt.Sprintf("blk.%d.attn_norm.weight", i)]
+			if t == nil {
+				return fmt.Errorf("engine: layer %d has no attn_norm", i)
+			}
+			if err := pin(&parts, &loads, t.Off, t.Off+t.Bytes); err != nil {
+				return err
+			}
+			rings = append(rings, region{lo: lo[i], hi: hi[i], from: from[i], buf: ring[k%slots]})
+			p.from = append(p.from, from[i])
+			p.bytes = append(p.bytes, min(to[i], e.src.file.Size())-from[i])
+			k++
+		} else if err := pin(&parts, &loads, lo[i], hi[i]); err != nil {
+			return err
+		}
+	}
+	for _, name := range rest {
+		t := e.src.file.Tensors[name]
+		if err := pin(&parts, &loads, t.Off, t.Off+t.Bytes); err != nil {
+			return err
+		}
+	}
+	if err := readIn(fd, loads, e.src.file.Size()); err != nil {
+		return err
+	}
+	parts = append(parts, rings...)
+	e.src.regions = move parts
+	e.streamed = move streamed
+	p.busy.Store(readers)
+	ref := sync.NewRef(move p)
+	for range readers {
+		q := ref
+		h := thread.Spawn(Box(move func() { pumpChunks(q.Get()) }))
+		h.Detach()
+	}
+	e.stream = Box(stream{file: move f, p: ref})
+	return nil
+}

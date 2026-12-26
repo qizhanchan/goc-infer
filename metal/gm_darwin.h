@@ -31,5 +31,6 @@ void     gmDispatch(uint64_t cmd, uint64_t pipe, const uint64_t* bufs, size_t nb
 void     gmBarrier(uint64_t cmd);
 void     gmCommit(uint64_t cmd);
 // Waits, frees the command and gives the GPU seconds it took; negative on error.
+void     gmNoCache(int32_t fd);
 double   gmWait(uint64_t cmd, uint8_t* err, size_t errCap);
 double   gmNow(void);

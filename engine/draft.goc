@@ -24,6 +24,7 @@ type Draft struct {
 	kernel  int
 	group   int
 	rank    int
+	vocab   int
 	layers  Vec[draftLayer]
 	fc      mat
 	fcNorm  metal.Slot
@@ -32,9 +33,9 @@ type Draft struct {
 	prev    int // offsets of the codebooks
 	succ    int
 
-	kTap, kConv, kTop, kNorm, kAdd, kQ, kK, kV, kAct, kAttn metal.Kernel
+	kTap, kConv, kTop, kNorm, kAdd, kQ, kK, kV, kAct, kAttn, kHalf metal.Kernel
 
-	feat, c, x, h, h2, y, y2, dyn, g, u, q, a, k, v metal.Buffer
+	half, feat, c, x, h, h2, y, y2, dyn, g, u, q, a, k, v metal.Buffer
 	gate, ids, vals                                 metal.Buffer
 	toks                                            metal.Buffer
 }
@@ -51,6 +52,9 @@ const topK = 16
 func loadDraft(path string, e *const Engine) (Draft, error) {
 	src, err := open(path, e.src.lib)
 	if err != nil {
+		return _, err
+	}
+	if src.w, err = unsafe(metal.Wrap(src.file.Addr(), src.file.Mapped())); err != nil {
 		return _, err
 	}
 	var f *const gguf.File = &src.file
@@ -89,7 +93,7 @@ func loadDraft(path string, e *const Engine) (Draft, error) {
 		return _, errors.New("engine: the draft model has no usable selector")
 	}
 	po, so := prev.Off, succ.Off
-	d := Draft{src: move src, cfg: c, ctx: e.Opt.Context, block: block, mask: mask, taps: move taps, kernel: kernel, group: group, rank: rank, prev: po, succ: so}
+	d := Draft{src: move src, cfg: c, ctx: e.Opt.Context, block: block, mask: mask, taps: move taps, kernel: kernel, group: group, rank: rank, vocab: e.Cfg.Vocab, prev: po, succ: so}
 	if err := d.setup(e.Opt.Batch); err != nil {
 		return _, err
 	}
@@ -179,6 +183,7 @@ func (d *Draft) setup(batch int) error {
 		{&d.kConv, "conv", {}, 0},
 		{&d.kTop, "top16", {}, 0},
 		{&d.kAct, "swiglu", {}, 0},
+		{&d.kHalf, "tohalf", {}, 0},
 		{&d.kNorm, "norm", {int32(c.Dim), 0, 0, 0, 0}, 2},
 		{&d.kAdd, "norm", {int32(c.Dim), 1, 0, 0, 0}, 2},
 		{&d.kQ, "qknorm", {int32(hd), int32(c.Heads), 0, 0, 0}, 4},
@@ -196,7 +201,7 @@ func (d *Draft) setup(batch int) error {
 		b *metal.Buffer
 		n int
 	}{
-		{&d.feat, batch * c.Dim * len(d.taps)}, {&d.c, batch * c.Dim}, {&d.k, batch * kd}, {&d.v, batch * kd},
+		{&d.half, max(batch*c.Dim*len(d.taps), b*c.FF) / 2}, {&d.feat, batch * c.Dim * len(d.taps)}, {&d.c, batch * c.Dim}, {&d.k, batch * kd}, {&d.v, batch * kd},
 		{&d.x, b * c.Dim}, {&d.h, b * c.Dim}, {&d.h2, b * c.Dim}, {&d.y, b * c.Dim}, {&d.y2, b * c.Dim}, {&d.dyn, b * proj},
 		{&d.g, b * c.FF}, {&d.u, b * c.FF}, {&d.q, b * qd}, {&d.a, b * qd},
 		{&d.gate, b * d.rank}, {&d.ids, b * topK}, {&d.vals, b * topK}, {&d.toks, b},
@@ -243,18 +248,28 @@ func (d *const Draft) keys(c *metal.Cmd, l *const draftLayer, freq metal.Slot, p
 func (d *const Draft) absorb(c *metal.Cmd, freq metal.Slot, pos int, n int) {
 	cf := d.cfg
 	na := [...]int32{bits(cf.Eps), 0}
-	mul(c, &d.fc, n, d.feat.At(0), d.c.At(0))
+	mul(c, &d.fc, n, halved(c, d.kHalf, n, cf.Dim*len(d.taps), d.feat.At(0), d.half.At(0)), d.c.At(0))
 	c.Barrier()
 	c.Dispatch(d.kNorm, metal.Grid{X: n, Threads: 256}, 128, na[:], d.c.At(0), d.c.At(0), d.c.At(0), d.fcNorm, d.fcNorm)
 	c.Barrier()
+	x := halved(c, d.kHalf, n, cf.Dim, d.c.At(0), d.half.At(0))
 	for i := range d.layers {
 		l := &d.layers[i]
-		mul(c, &l.k, n, d.c.At(0), d.k.At(0))
-		mul(c, &l.v, n, d.c.At(0), d.v.At(0))
+		mul(c, &l.k, n, x, d.k.At(0))
+		mul(c, &l.v, n, x, d.v.At(0))
 		c.Barrier()
 		d.keys(c, l, freq, pos, n)
 		c.Barrier()
 	}
+}
+
+// settle absorbs right away.
+func (d *const Draft) settle(freq metal.Slot, pos int, n int) error {
+	c := metal.Begin()
+	d.absorb(&c, freq, pos, n)
+	c.Commit()
+	_, err := c.Wait()
+	return err
 }
 
 func (d *const Draft) conv(c *metal.Cmd, x metal.Buffer, y metal.Buffer, base metal.Slot, side int) {
@@ -268,46 +283,48 @@ func (d *const Draft) guess(c *metal.Cmd, e *const Engine, pos int) {
 	cf := d.cfg
 	b := d.block
 	na := [...]int32{bits(cf.Eps), 0}
-	ea := [...]int32{0, bits(e.embScale)}
 	tg := metal.Grid{X: b, Threads: 256}
 	sa := [...]int32{int32(pos), bits(cf.Eps), int32(d.ctx), int32(b), 1}
 	x, h, h2, y, y2 := d.x.At(0), d.h.At(0), d.h2.At(0), d.y.At(0), d.y2.At(0)
-	c.Dispatch(e.embK, metal.Grid{X: ceil(cf.Dim, 512), Y: b, Threads: 32}, 0, ea[:], e.embAt, d.toks.At(0), x)
+	e.embed(c, d.toks, 0, b, x)
 	c.Barrier()
+	half := d.half.At(0)
 	c.Dispatch(d.kNorm, tg, 128, na[:], x, y, h, d.layers[0].attnNorm, d.outNorm)
 	c.Barrier()
 	for i := range d.layers {
 		l := &d.layers[i]
-		mul(c, &l.attnConv, b, h, d.dyn.At(0))
+		mul(c, &l.attnConv, b, halved(c, d.kHalf, b, cf.Dim, h, half), d.dyn.At(0))
 		c.Barrier()
 		d.conv(c, d.h, d.h2, l.attnBase, 0)
 		c.Barrier()
-		mul(c, &l.q, b, h2, d.q.At(0))
-		mul(c, &l.k, b, h2, d.k.At(0))
-		mul(c, &l.v, b, h2, d.v.At(0))
+		hx := halved(c, d.kHalf, b, cf.Dim, h2, half)
+		mul(c, &l.q, b, hx, d.q.At(0))
+		mul(c, &l.k, b, hx, d.k.At(0))
+		mul(c, &l.v, b, hx, d.v.At(0))
 		c.Barrier()
 		d.keys(c, l, e.draftFreq, pos, b)
 		c.Dispatch(d.kQ, metal.Grid{X: cf.Heads, Y: b, Threads: 32}, 0, sa[:], d.q.At(0), l.qNorm, e.draftFreq, l.kc)
 		c.Barrier()
 		c.Dispatch(d.kAttn, metal.Grid{X: cf.Heads, Y: ceil(b, 32), Threads: 128}, 32*cf.HeadDim*2+32*64*6+3*32*4, sa[:], d.q.At(0), l.kc, l.vc, d.a.At(0), d.a.At(0))
 		c.Barrier()
-		mul(c, &l.o, b, d.a.At(0), y)
+		mul(c, &l.o, b, halved(c, d.kHalf, b, cf.Heads*cf.HeadDim, d.a.At(0), half), y)
 		c.Barrier()
 		d.conv(c, d.y, d.y2, l.attnBase, 1)
 		c.Barrier()
 		c.Dispatch(d.kAdd, tg, 128, na[:], x, y2, h, l.ffNorm, l.ffNorm)
 		c.Barrier()
-		mul(c, &l.ffConv, b, h, d.dyn.At(0))
+		mul(c, &l.ffConv, b, halved(c, d.kHalf, b, cf.Dim, h, half), d.dyn.At(0))
 		c.Barrier()
 		d.conv(c, d.h, d.h2, l.ffBase, 0)
 		c.Barrier()
-		mul(c, &l.ffGate, b, h2, d.g.At(0))
-		mul(c, &l.ffUp, b, h2, d.u.At(0))
+		hx = halved(c, d.kHalf, b, cf.Dim, h2, half)
+		mul(c, &l.ffGate, b, hx, d.g.At(0))
+		mul(c, &l.ffUp, b, hx, d.u.At(0))
 		c.Barrier()
 		act := [...]int32{int32(b * cf.FF / 4)}
 		c.Dispatch(d.kAct, metal.Grid{X: ceil(b*cf.FF/4, 256), Threads: 256}, 0, act[:], d.g.At(0), d.u.At(0))
 		c.Barrier()
-		mul(c, &l.ffDown, b, d.u.At(0), y)
+		mul(c, &l.ffDown, b, halved(c, d.kHalf, b, cf.FF, d.u.At(0), half), y)
 		c.Barrier()
 		d.conv(c, d.y, d.y2, l.ffBase, 1)
 		c.Barrier()
@@ -319,7 +336,7 @@ func (d *const Draft) guess(c *metal.Cmd, e *const Engine, pos int) {
 		c.Barrier()
 	}
 	// Row 0 is the known token: only the masks are looked at.
-	h1 := h.Add(cf.Dim * 4)
+	h1 := halved(c, d.kHalf, b-1, cf.Dim, h.Add(cf.Dim*4), half)
 	mul(c, &e.out, b-1, h1, e.logits.At(0))
 	mul(c, &d.hidden, b-1, h1, d.gate.At(0))
 	c.Barrier()
@@ -351,7 +368,11 @@ func (d *const Draft) choose(last int32, out []int32, p []float32) int {
 		var s [topK]float32
 		best := 0
 		for k := range topK {
-			d.code(d.succ, unsafe(ids.At(i*topK+k)), &b)
+			id := unsafe(ids.At(i*topK + k))
+			if id < 0 || int(id) >= d.vocab {
+				continue // the logits are not numbers
+			}
+			d.code(d.succ, id, &b)
 			u := unsafe(vals.At(i*topK+k)) * d.cfg.LogitScale
 			if cap := d.cfg.SoftCap; cap > 0 {
 				u = cap * float32(math.Tanh(float64(u/cap)))
@@ -368,7 +389,7 @@ func (d *const Draft) choose(last int32, out []int32, p []float32) int {
 		for k := range topK {
 			sum += math.Exp(float64(s[k] - s[best]))
 		}
-		last = unsafe(ids.At(i*topK + best))
+		last = min(max(0, unsafe(ids.At(i*topK+best))), int32(d.vocab)-1)
 		out[i] = last
 		p[i] = float32(1 / sum)
 	}

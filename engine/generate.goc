@@ -1,0 +1,384 @@
+package engine
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+
+	"github.com/qizhanchan/goc-infer/metal"
+	"github.com/qizhanchan/goc-infer/token"
+)
+
+// An Image is N tokens of a prompt, from At on, whose embeddings are given.
+type Image struct {
+	At, N int
+	Wide  int    // tokens in a row
+	Key   string // the same for the same image only
+	Rows  sync.Ref[Vec[float32]]
+}
+
+// A Prompt is all of a conversation so far.
+type Prompt struct {
+	Tokens Vec[int32]
+	Images Vec[Image]
+}
+
+type span struct{ from, n int }
+
+// Stats says how a generation went.
+type Stats struct {
+	Prompt        int
+	Cached        int // tokens of the prompt that were still in the cache
+	PromptSeconds float64
+	Tokens        int
+	Seconds       float64 // after the first token
+	GPUSeconds    float64
+	Spec          Spec
+}
+
+// Speculative statistics of a generation.
+type Spec struct {
+	Rounds   int
+	Drafted  int
+	Accepted int
+}
+
+const maxVocab = 1 << 21
+
+const ahead = 3 // command buffers in flight
+
+// Tokenizer reads the tokenizer of the model.
+func (e *const Engine) Tokenizer() (token.Tokenizer, error) { return token.New(&e.src.file) }
+
+// Forget empties the cache.
+func (e *Engine) Forget() {
+	e.valid = 0
+	e.seen.Clear()
+}
+
+func holds(v []const Image, m *const Image) bool {
+	for _, x := range v {
+		if x.At == m.At && x.N == m.N && x.Key == m.Key {
+			return true
+		}
+	}
+	return false
+}
+
+// reuse gives how many tokens of the prompt the cache already holds. The
+// last token is always evaluated, for its logits.
+func (e *const Engine) reuse(p *const Prompt) int {
+	n := min(e.valid, len(p.Tokens)-1)
+	k := 0
+	for k < n && unsafe(e.tok(k).Load()) == p.Tokens[k] {
+		k++
+	}
+	for i := range p.Images {
+		if m := &p.Images[i]; m.At < k && !holds(e.seen, m) {
+			k = m.At
+		}
+	}
+	for i := range e.seen {
+		if m := &e.seen[i]; m.At < k && !holds(p.Images, m) {
+			k = m.At
+		}
+	}
+	return k
+}
+
+// paste gets the image rows among n tokens from pos on ready for start.
+func (e *Engine) paste(p *const Prompt, pos int, n int) error {
+	e.pasted.Clear()
+	w := e.Cfg.Dim
+	for i := range p.Images {
+		m := &p.Images[i]
+		a, z := max(pos, m.At), min(pos+n, m.At+m.N)
+		if a >= z {
+			continue
+		}
+		if e.pics.Len() == 0 {
+			b, err := metal.NewBuffer(e.Opt.Batch * w * 4)
+			if err != nil {
+				return err
+			}
+			e.pics = b
+			one := [...]metal.Buffer{b}
+			metal.Resident(one[:])
+		}
+		rows := m.Rows.Get()
+		if len(*rows) != m.N*w {
+			return fmt.Errorf("engine: an image of %d tokens has %d numbers", m.N, len(*rows))
+		}
+		to := unsafe.FromAddr[byte](e.pics.Addr() + uintptr((a-pos)*w*4))
+		unsafe(cmemcpy(to, unsafe.Cast[byte](unsafe.Of(&(*rows)[(a-m.At)*w])), uint((z-a)*w*4)))
+		e.pasted = append(e.pasted, span{from: a - pos, n: z - a})
+	}
+	return nil
+}
+
+// step evaluates n tokens from pos on, finds the best token of each row of
+// logits if that is all s asks for, and with absorb lets the draft learn
+// from all rows.
+func (e *const Engine) step(pos int, n int, w want, s *const Sampling, absorb bool) (float64, error) {
+	rows := 1
+	if w == wantAll {
+		rows = n
+	}
+	if w == wantNone || !s.plain() {
+		rows = 0
+	}
+	va := [...]int32{int32(e.Cfg.Vocab)}
+	k, l, b, f0 := e.kArg, e.logits.At(0), e.best.At(0), e.draftFreq
+	return e.run(pos, n, w, func(c *metal.Cmd) {
+		if rows > 0 {
+			c.Dispatch(k, metal.Grid{X: rows, Threads: 1024}, 32*8, va[:], l, b)
+		}
+		if absorb {
+			e.absorb4(c, pos, n)
+		}
+		if absorb && e.draft != nil {
+			e.draft.absorb(c, f0, pos, n)
+		}
+	})
+}
+
+// choose gives the token for position at after a step, from its row of logits.
+func (e *const Engine) choose(row int, at int, s *const Sampling) int32 {
+	if s.plain() {
+		return unsafe(unsafe.FromAddr[int32](e.best.Addr()).At(row))
+	}
+	c := e.Cfg
+	// A view of the buffer: goc makes slices of arrays only, so of a long one.
+	var all *const [maxVocab]float32 = unsafe(unsafe.FromAddr[[maxVocab]float32](e.logits.Addr() + uintptr(row*c.Vocab*4)).Raw())
+	from := max(0, at-max(0, s.LastN))
+	recent := make(Vec[int32], at-from)
+	for i := range recent {
+		recent[i] = unsafe(e.tok(from + i).Load())
+	}
+	return s.pick(all[:c.Vocab], func(x float32) float32 { return c.logit(x) }, recent, chance(s.Seed, at))
+}
+
+// Generate evaluates what the cache lacks of the prompt and then chooses up
+// to n tokens, calling f with each; f returning false stops it.
+func (e *Engine) Generate(p *const Prompt, n int, s *const Sampling, f func(t int32) bool) (Stats, error) {
+	if len(p.Tokens) == 0 {
+		return _, errors.New("engine: the prompt is empty")
+	}
+	at := len(p.Tokens) // position of the newest token, which is not evaluated yet
+	keep, err := e.rewind(e.reuse(p))
+	if err != nil {
+		return _, err
+	}
+	if err := e.check(keep, at-keep); err != nil {
+		return _, err
+	}
+	st := Stats{Prompt: at, Cached: keep}
+	e.valid = keep
+	if err := e.put(p.Tokens[keep:], keep); err != nil {
+		return _, err
+	}
+	e.seen = slices.Clone(p.Images)
+	e.positions(p.Images)
+	t0 := metal.Now()
+	for i := keep; i < at; {
+		m := min(e.Opt.Batch, at-i)
+		if mark := at - tailTokens; e.q4 != nil && i < mark {
+			m = min(m, mark-i)
+		}
+		w := wantLast
+		if i+m < at {
+			w = wantNone
+		}
+		if err := e.paste(p, i, m); err != nil {
+			return _, err
+		}
+		_, err := e.step(i, m, w, s, true)
+		e.pasted.Clear()
+		if err != nil {
+			return _, err
+		}
+		i += m
+		e.valid = i
+		if i == at-tailTokens {
+			if err := e.remember(i); err != nil {
+				return _, err
+			}
+		}
+	}
+	st.PromptSeconds = metal.Now() - t0
+	room := e.Opt.Context - at + 1
+	if e.draft != nil {
+		room = e.Opt.Context - at - e.draft.block // a whole block past the last token
+	} else if e.foreseen() {
+		room = e.Opt.Context - at - hold
+	}
+	n = min(n, room)
+	if n <= 0 {
+		return st, nil
+	}
+	t1 := metal.Now()
+	t := e.choose(0, at, s)
+	unsafe(e.tok(at).Store(t))
+	st.Tokens = 1
+	if !f(t) || n == 1 {
+		return st, nil
+	}
+	if e.draft != nil {
+		e.valid, err = e.speculate(at, n, s, &st, f)
+	} else if e.foreseen() {
+		e.valid, err = e.speculate4(at, n, s, &st, f)
+	} else if e.whole() && e.q4 == nil && s.plain() {
+		// (Qwen 4 needs the CPU for each token, to look it up in its table.)
+		err = e.rush(at, n, &st, f)
+	} else {
+		err = e.steady(at, n, s, &st, f)
+	}
+	if err != nil {
+		return _, err
+	}
+	st.Seconds = metal.Now() - t1
+	return st, nil
+}
+
+// Last gives the logits after a prompt that Generate evaluated with n = 0.
+func (e *const Engine) Last() Vec[float32] { return e.row(0) }
+
+// steady finds one token after another.
+func (e *Engine) steady(at int, n int, s *const Sampling, st *Stats, f func(t int32) bool) error {
+	for stop := false; st.Tokens < n && !stop; at++ {
+		g, err := e.step(at, 1, wantLast, s, false)
+		if err != nil {
+			return err
+		}
+		e.valid = at + 1
+		st.GPUSeconds += g
+		t := e.choose(0, at+1, s)
+		unsafe(e.tok(at + 1).Store(t))
+		st.Tokens++
+		stop = !f(t)
+	}
+	return nil
+}
+
+// rush is steady for the best token, which the GPU picks by itself: the next
+// step reads it from memory, so steps are queued ahead and the GPU never
+// waits for the CPU.
+func (e *Engine) rush(at int, n int, st *Stats, f func(t int32) bool) error {
+	var fly [ahead]metal.Cmd
+	va := [...]int32{int32(e.Cfg.Vocab)}
+	made := 1 // chosen or queued
+	for stop := false; st.Tokens < n && !stop; {
+		for made < n && made-st.Tokens < ahead {
+			c := metal.Begin()
+			e.encode(&c, at+made-1, 1, wantLast)
+			c.Barrier()
+			c.Dispatch(e.kArg, metal.Grid{X: 1, Threads: 1024}, 32*8, va[:], e.logits.At(0), e.toks.At((at+made)*4))
+			c.Commit()
+			e.Dispatches, e.Barriers = c.Dispatches, c.Barriers
+			fly[made%ahead] = move c
+			made++
+		}
+		g, err := fly[st.Tokens%ahead].Wait()
+		if err != nil {
+			return err
+		}
+		st.GPUSeconds += g
+		stop = !f(unsafe(e.tok(at + st.Tokens).Load()))
+		st.Tokens++
+	}
+	for i := st.Tokens; i < made; i++ {
+		if _, err := fly[i%ahead].Wait(); err != nil {
+			return err
+		}
+	}
+	e.valid = at + made - 1
+	return nil
+}
+
+// speculate is steady with the draft model. Every token given to f is chosen
+// from the large model's own logits: the draft only decides how many of them
+// one pass finds. It gives how many tokens the cache holds then.
+func (e *const Engine) speculate(at int, n int, s *const Sampling, st *Stats, f func(t int32) bool) (int, error) {
+	if e.draft == nil {
+		return 0, errors.New("engine: no draft")
+	}
+	var d *const Draft = &e.draft
+	last := unsafe(e.tok(at).Load())
+	fresh := 0 // rows of features the draft has not absorbed, which end before at
+	var guess, got [33]int32
+	var conf [32]float32
+	p := newPace(!e.whole())
+	for stop := false; st.Tokens < n && !stop; {
+		m := 0
+		if p.draft() {
+			w0 := metal.Now()
+			c := metal.Begin()
+			if fresh > 0 {
+				d.absorb(&c, e.draftFreq, at-fresh, fresh)
+			}
+			tk := unsafe.FromAddr[int32](d.toks.Addr())
+			unsafe(tk.Store(last))
+			for i := 1; i < d.block; i++ {
+				unsafe(tk.Add(i).Store(d.mask))
+			}
+			d.guess(&c, e, at)
+			c.Commit()
+			g, err := c.Wait()
+			if err != nil {
+				return 0, err
+			}
+			st.GPUSeconds += g
+			fresh = 0
+			d.choose(last, guess[:d.block-1], conf[:])
+			m = p.length(conf[:d.block-1], metal.Now()-w0)
+			for i := range m {
+				unsafe(e.tok(at + 1 + i).Store(guess[i]))
+			}
+		}
+		if fresh > 0 {
+			// No draft this time: the features go before new ones come.
+			if err := d.settle(e.draftFreq, at-fresh, fresh); err != nil {
+				return 0, err
+			}
+			fresh = 0
+		}
+		w0 := metal.Now()
+		// Without a guess every row is right: absorb it at once.
+		g, err := e.step(at, m+1, wantAll, s, m == 0)
+		if err != nil {
+			return 0, err
+		}
+		st.GPUSeconds += g
+		ok := 0
+		for {
+			got[ok] = e.choose(ok, at+1+ok, s)
+			if ok == m || got[ok] != guess[ok] {
+				break
+			}
+			ok++
+		}
+		p.learn(m, ok, metal.Now()-w0)
+		st.Spec.Rounds++
+		st.Spec.Drafted += m
+		st.Spec.Accepted += ok
+		// The guesses that held, and the large model's token after them.
+		last = got[ok]
+		unsafe(e.tok(at + 1 + ok).Store(last))
+		for i := 0; i <= ok && st.Tokens < n && !stop; i++ {
+			stop = !f(got[i])
+			st.Tokens++
+		}
+		fresh = ok + 1
+		if m == 0 {
+			fresh = 0
+		}
+		at += ok + 1
+	}
+	if fresh > 0 {
+		if err := d.settle(e.draftFreq, at-fresh, fresh); err != nil {
+			return 0, err
+		}
+	}
+	return at, nil
+}

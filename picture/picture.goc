@@ -1,0 +1,374 @@
+// Package picture reads pictures and scales them the way Pillow does, which
+// is how the training data of vision models is made.
+package picture
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"image/gif"
+	"image/jpeg"
+	"image/png"
+	"io"
+	"math"
+	"thread"
+)
+
+// A Picture is RGB, 3 bytes per pixel, row by row.
+type Picture struct {
+	W, H int
+	Pix  Vec[byte]
+}
+
+const maxPixels = 100_000_000
+
+// Decode reads a PNG, JPEG or GIF file. Like the models' own preprocessing it
+// drops transparency, and it turns photos the way their EXIF data says.
+func Decode(data []const byte) (Picture, error) {
+	kind := ""
+	switch {
+	case bytes.HasPrefix(data, []const byte("\x89PNG\r\n\x1a\n")):
+		kind = "png"
+	case bytes.HasPrefix(data, []const byte("\xff\xd8")):
+		kind = "jpeg"
+	case bytes.HasPrefix(data, []const byte("GIF8")):
+		kind = "gif"
+	default:
+		return _, errors.New("picture: neither PNG, JPEG nor GIF")
+	}
+	r := bytes.NewReader(data)
+	c, err := config(kind, &r)
+	if err != nil {
+		return _, err
+	}
+	if c.Width <= 0 || c.Height <= 0 || c.Width > maxPixels/c.Height {
+		return _, fmt.Errorf("picture: %d × %d pixels are too many or none", c.Width, c.Height)
+	}
+	r = bytes.NewReader(data)
+	m, err := decode(kind, &r)
+	if err != nil {
+		return _, err
+	}
+	if m == nil {
+		return _, errors.New("picture: there is no picture in the file")
+	}
+	p := rgb(&m)
+	if kind == "jpeg" {
+		return turned(move p, orientation(data)), nil
+	}
+	return p, nil
+}
+
+func config(kind string, r *io.Reader) (image.Config, error) {
+	switch kind {
+	case "png":
+		return png.DecodeConfig(r)
+	case "jpeg":
+		return jpeg.DecodeConfig(r)
+	}
+	return gif.DecodeConfig(r)
+}
+
+func decode(kind string, r *io.Reader) (?Box[image.Image], error) {
+	switch kind {
+	case "png":
+		return png.Decode(r)
+	case "jpeg":
+		return jpeg.Decode(r)
+	}
+	return gif.Decode(r)
+}
+
+func rgb(m *const image.Image) Picture {
+	b := m.Bounds()
+	w, h := b.Dx(), b.Dy()
+	p := Picture{W: w, H: h, Pix: make(Vec[byte], w*h*3)}
+	o := 0
+	switch x := m.(type) {
+	case *const image.YCbCr:
+		for j := b.Min.Y; j < b.Max.Y; j++ {
+			for i := b.Min.X; i < b.Max.X; i++ {
+				c := x.COffset(i, j)
+				p.Pix[o], p.Pix[o+1], p.Pix[o+2] = color.YCbCrToRGB(x.Y[x.YOffset(i, j)], x.Cb[c], x.Cr[c])
+				o += 3
+			}
+		}
+	case *const image.RGBA:
+		for j := range h {
+			for i := range w {
+				q := j*x.Stride + i*4
+				p.Pix[o], p.Pix[o+1], p.Pix[o+2] = x.Pix[q], x.Pix[q+1], x.Pix[q+2]
+				o += 3
+			}
+		}
+	case *const image.NRGBA:
+		for j := range h {
+			for i := range w {
+				q := j*x.Stride + i*4
+				p.Pix[o], p.Pix[o+1], p.Pix[o+2] = x.Pix[q], x.Pix[q+1], x.Pix[q+2]
+				o += 3
+			}
+		}
+	default:
+		for j := b.Min.Y; j < b.Max.Y; j++ {
+			for i := b.Min.X; i < b.Max.X; i++ {
+				cr, cg, cb, a := m.At(i, j).RGBA()
+				if a == 0 {
+					a = 0xffff
+				}
+				p.Pix[o] = byte(min(cr*0xffff/a, 0xffff) >> 8)
+				p.Pix[o+1] = byte(min(cg*0xffff/a, 0xffff) >> 8)
+				p.Pix[o+2] = byte(min(cb*0xffff/a, 0xffff) >> 8)
+				o += 3
+			}
+		}
+	}
+	return p
+}
+
+// orientation finds the EXIF orientation of a JPEG file, 1 if there is none.
+func orientation(d []const byte) int {
+	for i := 2; i+4 <= len(d) && d[i] == 0xff && d[i+1] != 0xda; {
+		n := int(d[i+2])<<8 | int(d[i+3])
+		if n < 2 || i+2+n > len(d) {
+			return 1
+		}
+		s := d[i+4 : i+2+n]
+		if d[i+1] == 0xe1 && len(s) > 14 && string(s[:6]) == "Exif\x00\x00" {
+			t := s[6:]
+			big := t[0] == 'M'
+			num := func(at int, n int) int {
+				v := 0
+				if at < 0 || at+n > len(t) {
+					return 0
+				}
+				for k := range n {
+					if big {
+						v = v<<8 | int(t[at+k])
+					} else {
+						v |= int(t[at+k]) << (8 * uint(k))
+					}
+				}
+				return v
+			}
+			at := num(4, 4)
+			for k := range num(at, 2) {
+				if e := at + 2 + 12*k; num(e, 2) == 0x112 {
+					if o := num(e+8, 2); o >= 1 && o <= 8 {
+						return o
+					}
+				}
+			}
+			return 1
+		}
+		i += 2 + n
+	}
+	return 1
+}
+
+// turned puts a picture upright.
+func turned(move p Picture, o int) Picture {
+	if o <= 1 {
+		return p
+	}
+	q := Picture{W: p.W, H: p.H, Pix: make(Vec[byte], len(p.Pix))}
+	if o >= 5 {
+		q.W, q.H = p.H, p.W
+	}
+	for y := range q.H {
+		for x := range q.W {
+			a, b := x, y // where it is in p
+			if o >= 5 {
+				a, b = y, x
+			}
+			switch o {
+			case 2, 7:
+				a = p.W - 1 - a
+				if o == 7 {
+					b = p.H - 1 - b
+				}
+			case 3:
+				a, b = p.W-1-a, p.H-1-b
+			case 4:
+				b = p.H - 1 - b
+			case 6:
+				b = p.H - 1 - b
+			case 8:
+				a = p.W - 1 - a
+			}
+			for c := range 3 {
+				q.Pix[(y*q.W+x)*3+c] = p.Pix[(b*p.W+a)*3+c]
+			}
+		}
+	}
+	return q
+}
+
+// Fit gives the size to scale a picture to: whole cells of cell × cell pixels,
+// at most most of them, about as wide for their height as the picture.
+func Fit(w int, h int, cell int, most int) (int, int) {
+	y, x := float64(h)/float64(cell), float64(w)/float64(cell)
+	if ratio := x / y; x*y > float64(most) {
+		y = math.Sqrt(float64(most) / ratio)
+		x = y * ratio
+	}
+	want := float64(h) / float64(w)
+	by, bx, best := -1, -1, 0.0
+	for _, ny := range [...]int{int(math.Floor(y)), int(math.Ceil(y))} {
+		for _, nx := range [...]int{int(math.Floor(x)), int(math.Ceil(x))} {
+			if ny < 1 || nx < 1 || ny*nx > most {
+				continue
+			}
+			d := math.Abs(float64(ny)/float64(nx) - want)
+			if by < 0 || d < best || (d == best && ny*nx > by*bx) {
+				by, bx, best = ny, nx, d
+			}
+		}
+	}
+	if by < 0 {
+		// Thinner than a cell for more cells than there may be.
+		by, bx = min(most, max(1, int(y))), min(most, max(1, int(x)))
+	}
+	return bx * cell, by * cell
+}
+
+// FitQwen is Fit as Qwen's models want it: whole cells nearest to the
+// picture's size, at least least and at most most of them.
+func FitQwen(w int, h int, cell int, least int, most int) (int, int) {
+	y, x := float64(h)/float64(cell), float64(w)/float64(cell)
+	ny, nx := max(1, int(math.RoundToEven(y))), max(1, int(math.RoundToEven(x)))
+	if ny*nx > most {
+		k := math.Sqrt(x * y / float64(most))
+		ny, nx = max(1, int(math.Floor(y/k))), max(1, int(math.Floor(x/k)))
+		ny, nx = min(ny, most/nx), min(nx, most) // thinner than a cell
+	} else if ny*nx < least {
+		k := math.Sqrt(float64(least) / (x * y))
+		ny, nx = int(math.Ceil(y*k)), int(math.Ceil(x*k))
+	}
+	return nx * cell, max(1, ny) * cell
+}
+
+// A Filter is how to scale.
+type Filter int
+
+const (
+	Lanczos Filter = iota
+	Bicubic
+)
+
+const fine = 22 // bits after the point of a weight
+
+type weights struct {
+	size  int
+	first Vec[int32]
+	count Vec[int32]
+	k     Vec[int32] // size for each output pixel
+}
+
+// scaling gives the weights that scale n pixels to m, in Pillow's fixed point.
+func scaling(n int, m int, how Filter) weights {
+	scale := float64(n) / float64(m)
+	wide := max(scale, 1)
+	reach := 3.0
+	if how == Bicubic {
+		reach = 2
+	}
+	support := reach * wide
+	r := weights{size: int(math.Ceil(support))*2 + 1}
+	sinc := func(x float64) float64 {
+		if x == 0 {
+			return 1
+		}
+		return math.Sin(math.Pi*x) / (math.Pi * x)
+	}
+	w := make(Vec[float64], r.size)
+	for i := range m {
+		center := (float64(i) + 0.5) * scale
+		lo := max(0, int(center-support+0.5))
+		hi := min(n, int(center+support+0.5))
+		sum := 0.0
+		for x := lo; x < hi; x++ {
+			d := (float64(x) - center + 0.5) * (1 / wide)
+			v := 0.0
+			if how == Bicubic {
+				if t := math.Abs(d); t < 1 {
+					v = (1.5*t-2.5)*t*t + 1
+				} else if t < 2 {
+					v = ((-0.5*t+2.5)*t-4)*t + 2
+				}
+			} else if d >= -3 && d < 3 {
+				v = sinc(d) * sinc(d/3)
+			}
+			w[x-lo] = v
+			sum += v
+		}
+		r.first = append(r.first, int32(lo))
+		r.count = append(r.count, int32(hi-lo))
+		for x := range r.size {
+			v := 0.0
+			if x < hi-lo {
+				v = w[x]
+				if sum != 0 {
+					v /= sum
+				}
+			}
+			round := 0.5
+			if v < 0 {
+				round = -0.5
+			}
+			r.k = append(r.k, int32(v*(1<<fine)+round))
+		}
+	}
+	return r
+}
+
+func clip(v int32) byte { return byte(min(max(v>>fine, 0), 255)) }
+
+// Resize scales a picture, first in x, then in y.
+func (p *const Picture) Resize(w int, h int, how Filter) Picture {
+	a := scaling(p.W, w, how)
+	mid := make(Vec[byte], w*p.H*3)
+	thread.ParallelChunks(mid[:], w*3*ceil(p.H, 32), func(i int, part []byte) {
+		for y := range len(part) / (w * 3) {
+			row := p.Pix[(i*ceil(p.H, 32)+y)*p.W*3:]
+			out := part[y*w*3 : (y+1)*w*3]
+			for x := range w {
+				s0, s1, s2 := int32(1<<(fine-1)), int32(1<<(fine-1)), int32(1<<(fine-1))
+				from := int(a.first[x]) * 3
+				k := a.k[x*a.size : x*a.size+int(a.count[x])]
+				for j, q := range k {
+					s0 += int32(row[from+3*j]) * q
+					s1 += int32(row[from+3*j+1]) * q
+					s2 += int32(row[from+3*j+2]) * q
+				}
+				out[3*x], out[3*x+1], out[3*x+2] = clip(s0), clip(s1), clip(s2)
+			}
+		}
+	})
+	b := scaling(p.H, h, how)
+	r := Picture{W: w, H: h, Pix: make(Vec[byte], w*h*3)}
+	thread.ParallelChunks(r.Pix[:], w*3*ceil(h, 32), func(i int, part []byte) {
+		acc := make(Vec[int32], w*3)
+		for y := range len(part) / (w * 3) {
+			t := i*ceil(h, 32) + y
+			for x := range acc {
+				acc[x] = 1 << (fine - 1)
+			}
+			for j := range int(b.count[t]) {
+				q := b.k[t*b.size+j]
+				row := mid[(int(b.first[t])+j)*w*3 : (int(b.first[t])+j+1)*w*3]
+				for x, v := range row {
+					acc[x] += int32(v) * q
+				}
+			}
+			for x, v := range acc {
+				part[y*w*3+x] = clip(v)
+			}
+		}
+	})
+	return r
+}
+
+func ceil(a, b int) int { return (a + b - 1) / b }

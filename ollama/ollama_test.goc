@@ -1,0 +1,33 @@
+package ollama
+
+import "testing"
+
+func TestHalf(t *testing.T) {
+	for _, c := range [...]struct {
+		f float32
+		h uint16
+	}{{0, 0}, {1, 0x3c00}, {-2, 0xc000}, {65504, 0x7bff}, {65520, 0x7c00}, {5.9604645e-08, 1}, {6.1035156e-05, 0x400}, {1.00048828125, 0x3c00}, {1.00146484375, 0x3c02}} {
+		if h := half(c.f); h != c.h {
+			t.Errorf("half(%v) = %#x, not %#x", c.f, h, c.h)
+		}
+	}
+}
+
+func TestPermuted(t *testing.T) {
+	// Pairs (i, i+4) of each head of 8 become neighbors.
+	want := [...]int{0, 4, 1, 5, 2, 6, 3, 7, 8, 12, 9, 13, 10, 14, 11, 15}
+	for r, w := range want {
+		if g := permuted(r, 8); g != w {
+			t.Errorf("row %d comes from %d, not %d", r, g, w)
+		}
+	}
+	if permuted(5, 0) != 5 {
+		t.Error("a matrix without heads was permuted")
+	}
+}
+
+func TestSpread(t *testing.T) {
+	if g := spread(0x87654321); g != 0x0807060504030201 {
+		t.Errorf("%#x", g)
+	}
+}

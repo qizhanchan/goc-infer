@@ -1,0 +1,401 @@
+// Package serve offers a model over HTTP, the way OpenAI's API does.
+//
+// The connections have a thread of their own; the model stays on the thread
+// that called Run and answers one request after another.
+package serve
+
+import (
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"exec"
+	"fmt"
+	"io"
+	"mem"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"queue"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"thread"
+	"time"
+
+	"github.com/qizhanchan/goc-infer/chat"
+	"github.com/qizhanchan/goc-infer/engine"
+	"github.com/qizhanchan/goc-infer/token"
+)
+
+const (
+	maxBody  = 64 << 20
+	maxQueue = 32
+)
+
+// Options say how to serve.
+type Options struct {
+	Addr  string // such as 127.0.0.1:8080
+	Name  string // of the model
+	Key   string // clients must send it, if not empty
+	Think string
+	Usual engine.Sampling
+}
+
+// An event is news about a reply.
+type event struct {
+	thought, text string
+	err           string
+	end           ?chat.Result
+}
+
+// A mailbox takes events from the model's thread to a connection's task.
+type mailbox struct {
+	news sync.Mutex[Vec[event]]
+	bell exec.Signal
+	gone sync.Ref[atomic.Bool] // nobody waits any more
+}
+
+func (b *const mailbox) send(e event) {
+	b.news.With(func(v *Vec[event]) { *v = append(*v, e) })
+	b.bell.Fire()
+}
+
+type job struct {
+	r   chat.Request
+	out mailbox
+}
+
+// A waiter tells the model's thread when its request is given up.
+type waiter struct{ gone sync.Ref[atomic.Bool] }
+
+drop (w *waiter) { w.gone.Get().Store(true) }
+
+func work(m *chat.Model, j *const job) {
+	if j.out.gone.Get().Load() {
+		return
+	}
+	r, err := m.Reply(&j.r, func(thought string, text string) bool {
+		j.out.send(event{thought: thought, text: text})
+		return !j.out.gone.Get().Load()
+	})
+	if err != nil {
+		j.out.send(event{err: err.Error()})
+		return
+	}
+	j.out.send(event{end: r})
+}
+
+func loopback(host string) bool {
+	return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
+}
+
+// foreign says whether a browser sends this for a web page that is not from
+// this computer. Such pages must not get to use the model.
+func foreign(r *const http.Request, local bool) bool {
+	if local {
+		h := r.Host
+		if i := strings.LastIndexByte(h, ':'); i >= 0 && !strings.HasSuffix(h, "]") {
+			h = h[:i]
+		}
+		if !loopback(h) {
+			return true // a name that was made to point here
+		}
+	}
+	o := r.Header.Get("Origin")
+	if o == "" {
+		return false
+	}
+	u, err := url.Parse(o)
+	if err != nil {
+		return true
+	}
+	return !loopback(u.Hostname())
+}
+
+func answer[T any](w *http.ResponseWriter, code int, v *const T) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		http.Error(w, "the reply cannot be written", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	w.Write(b)
+}
+
+func refuse(w *http.ResponseWriter, code int, what string) {
+	kind := "invalid_request_error"
+	if code >= 500 {
+		kind = "server_error"
+	}
+	e := apiError{Error: {Message: what, Type: kind}}
+	answer(w, code, &e)
+}
+
+type apiModel struct {
+	ID     string `json:"id"`
+	Object string `json:"object"`
+	Owner  string `json:"owned_by"`
+}
+
+type apiModels struct {
+	Object string        `json:"object"`
+	Data   Vec[apiModel] `json:"data"`
+}
+
+// A desk receives the calls.
+type desk struct {
+	opt   Options
+	local bool
+	jobs  queue.Queue[job]
+	rt    exec.Rt
+}
+
+func (d *const desk) allowed(w *http.ResponseWriter, r *const http.Request) bool {
+	if foreign(r, d.local) {
+		refuse(w, http.StatusForbidden, "calls from other sites are not allowed")
+		return false
+	}
+	if d.opt.Key != "" {
+		want := Vec[byte]("Bearer " + d.opt.Key)
+		if subtle.ConstantTimeCompare(Vec[byte](r.Header.Get("Authorization")), want) != 1 {
+			refuse(w, http.StatusUnauthorized, "the API key is missing or wrong")
+			return false
+		}
+	}
+	return true
+}
+
+func (d *const desk) reply(id string, talk bool, chunk bool, c *const apiChoice) apiReply {
+	o := "text_completion"
+	if talk {
+		o = "chat.completion"
+		if chunk {
+			o = "chat.completion.chunk"
+		}
+	}
+	r := apiReply{ID: id, Object: o, Created: time.Now().Unix(), Model: d.opt.Name}
+	r.Choices = append(r.Choices, *c)
+	return r
+}
+
+async func (d *const desk) complete(w *http.ResponseWriter, r *http.Request, talk bool) {
+	if !d.allowed(w, r) {
+		return
+	}
+	if r.Method != "POST" {
+		refuse(w, http.StatusMethodNotAllowed, "use POST")
+		return
+	}
+	body := Vec[byte]{}
+	if r.Body != nil {
+		b, err := io.ReadAll(&r.Body)
+		if err != nil {
+			refuse(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		body = move b
+	}
+	var q apiRequest
+	if err := json.Unmarshal(body, &q); err != nil {
+		refuse(w, http.StatusBadRequest, "the body is not a request: "+err.Error())
+		return
+	}
+	req, err := request(&q, talk, d.opt.Usual, token.Style{Think: d.opt.Think, Date: time.Now().Format("2006-01-02")})
+	if err != nil {
+		refuse(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	bell, err := d.rt.NewSignal()
+	if err != nil {
+		refuse(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	box := mailbox{news: sync.NewMutex[Vec[event]](Vec[event]{}), bell: bell, gone: sync.NewRef(atomic.Bool{})}
+	guard := waiter{gone: box.gone}
+	_ = &guard
+	if back := d.jobs.TrySend(job{r: move req, out: box}); back != nil {
+		refuse(w, http.StatusServiceUnavailable, "too many requests are waiting")
+		return
+	}
+	id := "cmpl-" + rand.Text()
+	if talk {
+		id = "chat" + id
+	}
+	started := false
+	thought, text := "", ""
+	for {
+		await box.bell.Wait(d.rt)
+		es := Vec[event]{}
+		box.news.With(func(v *Vec[event]) { mem.Swap(v, &es) })
+		for i := range es {
+			e := &es[i]
+			if e.err != "" {
+				if !started {
+					refuse(w, http.StatusBadRequest, e.err)
+				} else {
+					x := apiError{Error: {Message: e.err, Type: "server_error"}}
+					push(w, &x)
+				}
+				return
+			}
+			if q.Stream && !started {
+				started = true
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.Header().Set("Cache-Control", "no-cache")
+				if talk {
+					c := apiChoice{Delta: apiDelta{Role: "assistant"}}
+					x := d.reply(id, talk, true, &c)
+					push(w, &x)
+				}
+			}
+			if end := e.end; end != nil {
+				why := string(end.End)
+				if !q.Stream {
+					c := apiChoice{Finish: why}
+					if talk {
+						m := apiDelta{Role: "assistant", Content: text}
+						if thought != "" {
+							m.Reasoning = thought
+						}
+						c.Message = m
+					} else {
+						c.Text = text
+					}
+					x := d.reply(id, talk, false, &c)
+					x.Usage, x.Timings = usage(&end), timings(&end)
+					answer(w, http.StatusOK, &x)
+					return
+				}
+				c := apiChoice{Finish: why}
+				if talk {
+					c.Delta = apiDelta{}
+				} else {
+					c.Text = ""
+				}
+				x := d.reply(id, talk, true, &c)
+				x.Timings = timings(&end)
+				push(w, &x)
+				if q.Options?.Usage ?? false {
+					y := d.reply(id, talk, true, &c)
+					y.Choices.Clear()
+					y.Usage = usage(&end)
+					push(w, &y)
+				}
+				w.Write([]const byte("data: [DONE]\n\n"))
+				w.Write([]const byte(""))
+				return
+			}
+			if !q.Stream {
+				thought += e.thought
+				text += e.text
+				continue
+			}
+			c := apiChoice{}
+			if talk {
+				var m apiDelta
+				if e.thought != "" {
+					m.Reasoning = e.thought
+				}
+				if e.text != "" {
+					m.Content = e.text
+				}
+				c.Delta = m
+			} else {
+				c.Text = e.text
+			}
+			x := d.reply(id, talk, true, &c)
+			push(w, &x)
+		}
+		if q.Stream {
+			// Send it, and notice when nobody listens any more.
+			rc := http.NewResponseController(w)
+			if err := await rc.Flush(); err != nil {
+				return
+			}
+		}
+	}
+}
+
+// push writes one server-sent event.
+func push[T any](w *http.ResponseWriter, v *const T) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	w.Write([]const byte("data: "))
+	w.Write(b)
+	w.Write([]const byte("\n\n"))
+}
+
+func (d *const desk) models(w *http.ResponseWriter, r *const http.Request) {
+	if d.allowed(w, r) {
+		m := apiModels{Object: "list", Data: {apiModel{ID: d.opt.Name, Object: "model", Owner: "local"}}}
+		answer(w, http.StatusOK, &m)
+	}
+}
+
+func listen(addr netip.AddrPort, opt Options, jobs queue.Queue[job]) error {
+	rt, err := exec.New()
+	if err != nil {
+		return err
+	}
+	ln, err := rt.ListenTCP(addr)
+	if err != nil {
+		return err
+	}
+	w := os.Stderr()
+	fmt.Fprintf(&w, "listening on http://%s/v1\n", ln.Addr().String())
+	k := desk{opt: opt, local: addr.Addr().IsLoopback(), jobs: jobs, rt: rt}
+	mux := http.NewServeMux()
+	a, b, c := k, k, k
+	mux.HandleFunc("/v1/chat/completions", move async func(w *http.ResponseWriter, r *http.Request) { await a.complete(w, r, true) })
+	mux.HandleFunc("/v1/completions", move async func(w *http.ResponseWriter, r *http.Request) { await b.complete(w, r, false) })
+	mux.HandleFunc("GET /v1/models", move async func(w *http.ResponseWriter, r *http.Request) { c.models(w, r) })
+	mux.HandleFunc("GET /health", async func(w *http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]const byte("{\"status\":\"ok\"}"))
+	})
+	srv := http.Server{Handler: http.HandlerOf(move mux), MaxBodyBytes: maxBody, ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout: 60 * time.Second, IdleTimeout: 120 * time.Second}
+	var hold ?exec.Listener = move ln
+	var bad error
+	if err := rt.Block(async func() {
+		if l := mem.Take(&hold); l != nil {
+			bad = await srv.ServeOn(rt, move l)
+		}
+	}); err != nil {
+		return err
+	}
+	return bad
+}
+
+// Run serves m until the listener fails.
+func Run(m *chat.Model, opt Options) error {
+	addr, err := netip.ParseAddrPort(strings.Replace(opt.Addr, "localhost:", "127.0.0.1:", 1))
+	if err != nil {
+		return err
+	}
+	if !addr.Addr().IsLoopback() && opt.Key == "" {
+		return errors.New("serve: an address other computers can reach needs an API key in GOC_INFER_API_KEY")
+	}
+	jobs := queue.New[job](maxQueue)
+	theirs := jobs
+	bad := sync.NewMutex[string]("")
+	why := bad
+	h := thread.Spawn(Box(move func() {
+		if err := listen(addr, opt, theirs); err != nil {
+			why.With(func(s *string) { *s = err.Error() })
+		}
+		theirs.Close()
+	}))
+	h.Detach()
+	for j := range jobs.Iter() {
+		work(m, &j)
+	}
+	s := ""
+	bad.With(func(x *string) { s = *x })
+	return errors.New("serve: " + s)
+}

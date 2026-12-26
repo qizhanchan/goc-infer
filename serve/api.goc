@@ -1,0 +1,282 @@
+package serve
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+
+	"github.com/qizhanchan/goc-infer/chat"
+	"github.com/qizhanchan/goc-infer/engine"
+	"github.com/qizhanchan/goc-infer/token"
+)
+
+// The requests of the OpenAI API, as far as they are understood. What would
+// change the reply and is not supported is an error, never ignored.
+
+type apiURL struct {
+	URL string `json:"url"`
+}
+
+type apiPart struct {
+	Type  string  `json:"type"`
+	Text  string  `json:"text"`
+	Image ?apiURL `json:"image_url"`
+}
+
+type apiMessage struct {
+	Role      string          `json:"role"`
+	Content   json.RawMessage `json:"content"`
+	Reasoning ?string         `json:"reasoning_content"`
+	ToolCalls json.RawMessage `json:"tool_calls"`
+}
+
+type apiStreamOptions struct {
+	Usage bool `json:"include_usage"`
+}
+
+type apiFormat struct {
+	Type string `json:"type"`
+}
+
+type apiRequest struct {
+	Messages  Vec[apiMessage]   `json:"messages"`
+	Prompt    ?string           `json:"prompt"`
+	Stream    bool              `json:"stream"`
+	Options   ?apiStreamOptions `json:"stream_options"`
+	Most      ?int              `json:"max_tokens"`
+	Most2     ?int              `json:"max_completion_tokens"`
+	Temp      ?float64          `json:"temperature"`
+	TopP      ?float64          `json:"top_p"`
+	TopK      ?int              `json:"top_k"`
+	MinP      ?float64          `json:"min_p"`
+	Presence  ?float64          `json:"presence_penalty"`
+	Frequency ?float64          `json:"frequency_penalty"`
+	Repeat    ?float64          `json:"repeat_penalty"`
+	Seed      ?int64            `json:"seed"`
+	Stop      json.RawMessage   `json:"stop"`
+	Effort    ?string           `json:"reasoning_effort"`
+	N         ?int              `json:"n"`
+	Tools     json.RawMessage   `json:"tools"`
+	Format    ?apiFormat        `json:"response_format"`
+	Logprobs  json.RawMessage   `json:"logprobs"`
+}
+
+func null(m json.RawMessage) bool {
+	s := strings.TrimSpace(string(m[:]))
+	return s == "" || s == "null" || s == "[]" || s == "false"
+}
+
+// picture gives the bytes of a data URL. Other URLs are refused: fetching them
+// would let a client reach whatever this computer reaches.
+func picture(url string) (Vec[byte], error) {
+	head, data, ok := strings.Cut(url, ",")
+	if !strings.HasPrefix(head, "data:image/") || !strings.HasSuffix(head, ";base64") || !ok {
+		return _, errors.New("image_url must be a data:image/...;base64 URL")
+	}
+	return base64.StdEncoding.DecodeString(data)
+}
+
+func message(m *const apiMessage) (chat.Message, error) {
+	r := chat.Message{Role: m.Role, Thought: m.Reasoning ?? ""}
+	if m.Role == "developer" {
+		r.Role = "system"
+	}
+	if !null(m.ToolCalls) {
+		return _, errors.New("tool calls are not supported")
+	}
+	if null(m.Content) {
+		return r, nil
+	}
+	s := ""
+	if json.Unmarshal(m.Content[:], &s) == nil {
+		r.Parts = append(r.Parts, chat.Part{Text: s})
+		return r, nil
+	}
+	ps := Vec[apiPart]{}
+	if err := json.Unmarshal(m.Content[:], &ps); err != nil {
+		return _, errors.New("the content of a message must be a string or a list of parts")
+	}
+	for i := range ps {
+		p := &ps[i]
+		switch p.Type {
+		case "text":
+			r.Parts = append(r.Parts, chat.Part{Text: p.Text})
+		case "image_url":
+			b, err := picture(p.Image?.URL ?? "")
+			if err != nil {
+				return _, err
+			}
+			r.Parts = append(r.Parts, chat.Part{Picture: move b})
+		default:
+			return _, fmt.Errorf("content of type %q is not supported", p.Type)
+		}
+	}
+	return r, nil
+}
+
+func within(what string, v ?float64, lo float64, hi float64, to *float64) error {
+	if v != nil {
+		if math.IsNaN(v) || v < lo || v > hi {
+			return fmt.Errorf("%s must be from %v to %v", what, lo, hi)
+		}
+		*to = v
+	}
+	return nil
+}
+
+// request turns the body of a call into a request; usual is how to sample
+// where the body does not say.
+func request(q *const apiRequest, talk bool, usual engine.Sampling, st token.Style) (chat.Request, error) {
+	r := chat.Request{Sampling: usual, Style: st}
+	if (q.N ?? 1) != 1 {
+		return _, errors.New("n other than 1 is not supported")
+	}
+	if !null(q.Tools) {
+		return _, errors.New("tools are not supported")
+	}
+	if !null(q.Logprobs) {
+		return _, errors.New("logprobs are not supported")
+	}
+	if f := q.Format?.Type ?? "text"; f != "text" {
+		return _, fmt.Errorf("response_format %q is not supported", f)
+	}
+	if talk {
+		if len(q.Messages) == 0 {
+			return _, errors.New("messages is empty")
+		}
+		for i := range q.Messages {
+			m, err := message(&q.Messages[i])
+			if err != nil {
+				return _, err
+			}
+			r.Messages = append(r.Messages, move m)
+		}
+	} else {
+		r.Text = q.Prompt ?? ""
+		if r.Text == "" {
+			return _, errors.New("prompt must be a string that is not empty")
+		}
+	}
+	r.Most = q.Most2 ?? (q.Most ?? 0)
+	if r.Most < 0 {
+		r.Most = 0
+	}
+	s := &r.Sampling
+	if err := within("temperature", q.Temp, 0, 10, &s.Temp); err != nil {
+		return _, err
+	}
+	if err := within("top_p", q.TopP, 0, 1, &s.TopP); err != nil {
+		return _, err
+	}
+	if err := within("min_p", q.MinP, 0, 1, &s.MinP); err != nil {
+		return _, err
+	}
+	if err := within("presence_penalty", q.Presence, -10, 10, &s.Presence); err != nil {
+		return _, err
+	}
+	if err := within("frequency_penalty", q.Frequency, -10, 10, &s.Frequency); err != nil {
+		return _, err
+	}
+	if err := within("repeat_penalty", q.Repeat, 0.1, 10, &s.Repeat); err != nil {
+		return _, err
+	}
+	if k := q.TopK; k != nil {
+		s.TopK = max(0, k)
+	}
+	if k := q.Seed; k != nil {
+		s.Seed = uint64(k)
+	}
+	if e := q.Effort; e != nil {
+		r.Style.Think = e
+		if e == "none" || e == "minimal" {
+			r.Style.Think = "off"
+		}
+		if e == "xhigh" {
+			r.Style.Think = "max"
+		}
+	}
+	if !null(q.Stop) {
+		one := ""
+		if json.Unmarshal(q.Stop[:], &one) == nil {
+			r.Stop = append(r.Stop, one)
+		} else if json.Unmarshal(q.Stop[:], &r.Stop) != nil {
+			return _, errors.New("stop must be a string or a list of strings")
+		}
+		if len(r.Stop) > 16 {
+			return _, errors.New("more than 16 stop strings")
+		}
+	}
+	return r, nil
+}
+
+// What is sent back.
+
+type apiUsageDetails struct {
+	Cached int `json:"cached_tokens"`
+}
+
+type apiUsage struct {
+	Prompt     int             `json:"prompt_tokens"`
+	Completion int             `json:"completion_tokens"`
+	Total      int             `json:"total_tokens"`
+	Details    apiUsageDetails `json:"prompt_tokens_details"`
+}
+
+type apiTimings struct {
+	PromptPerSecond    float64 `json:"prompt_per_second"`
+	PredictedPerSecond float64 `json:"predicted_per_second"`
+	Drafted            int     `json:"draft_n"`
+	Accepted           int     `json:"draft_n_accepted"`
+}
+
+type apiDelta struct {
+	Role      ?string `json:"role,omitempty"`
+	Content   ?string `json:"content,omitempty"`
+	Reasoning ?string `json:"reasoning_content,omitempty"`
+}
+
+type apiChoice struct {
+	Index   int       `json:"index"`
+	Message ?apiDelta `json:"message,omitempty"`
+	Delta   ?apiDelta `json:"delta,omitempty"`
+	Text    ?string   `json:"text,omitempty"`
+	Finish  ?string   `json:"finish_reason"`
+}
+
+type apiReply struct {
+	ID      string         `json:"id"`
+	Object  string         `json:"object"`
+	Created int64          `json:"created"`
+	Model   string         `json:"model"`
+	Choices Vec[apiChoice] `json:"choices"`
+	Usage   ?apiUsage      `json:"usage,omitempty"`
+	Timings ?apiTimings    `json:"timings,omitempty"`
+}
+
+type apiErrorBody struct {
+	Message string `json:"message"`
+	Type    string `json:"type"`
+}
+
+type apiError struct {
+	Error apiErrorBody `json:"error"`
+}
+
+func per(n int, s float64) float64 {
+	if s <= 0 || n <= 0 {
+		return 0
+	}
+	return float64(n) / s
+}
+
+func usage(r *const chat.Result) apiUsage {
+	return apiUsage{Prompt: r.Prompt, Completion: r.Tokens, Total: r.Prompt + r.Tokens, Details: {Cached: r.Cached}}
+}
+
+func timings(r *const chat.Result) apiTimings {
+	return apiTimings{PromptPerSecond: per(r.Prompt-r.Cached, r.PromptSeconds), PredictedPerSecond: per(r.Tokens-1, r.Seconds),
+		Drafted: r.Spec.Drafted, Accepted: r.Spec.Accepted}
+}

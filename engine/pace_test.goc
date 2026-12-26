@@ -1,0 +1,55 @@
+package engine
+
+import "testing"
+
+func fill(c float32) [15]float32 {
+	var v [15]float32
+	for i := range v {
+		v[i] = c
+	}
+	return v
+}
+
+func TestPaceFollowsConfidence(t *testing.T) {
+	p := newPace(false)
+	for i, s := range [...]float64{0.125, 0.128, 0.150, 0.185, 0.2, 0.21} {
+		p.cost[i] = s
+	}
+	low, high := fill(0.08), fill(0.99)
+	if n := p.length(low[:], 0.03); n > 1 {
+		t.Errorf("checks %d guesses that hardly ever hold", n)
+	}
+	if n := p.length(high[:], 0.03); n != 15 {
+		t.Errorf("checks %d of 15 sure guesses", n)
+	}
+}
+
+func TestPaceStopsDraftingWhenItDoesNotPay(t *testing.T) {
+	p := newPace(false)
+	for i, s := range [...]float64{0.125, 0.128, 0.150, 0.185, 0.2, 0.21} {
+		p.cost[i] = s
+	}
+	low := fill(0.05)
+	drafts := 0
+	for range 200 {
+		if p.draft() {
+			drafts++
+			m := p.length(low[:], 0.03)
+			p.learn(m, 0, p.step(m+1))
+		} else {
+			p.learn(0, 0, 0.125)
+		}
+	}
+	if drafts > 80 {
+		t.Errorf("%d of 200 steps drafted in vain", drafts)
+	}
+}
+
+func TestPaceChecksEverythingWhenReadingDominates(t *testing.T) {
+	p := newPace(true)
+	p.cost[0] = 2
+	mid := fill(0.4)
+	if n := p.length(mid[:], 0.03); n < 7 {
+		t.Errorf("checks only %d guesses although rows are free", n)
+	}
+}

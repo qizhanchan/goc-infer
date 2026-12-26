@@ -139,3 +139,6 @@ double gmNow(void) {
     clock_gettime(CLOCK_UPTIME_RAW, &t);
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
+
+#include <fcntl.h>
+void gmNoCache(int32_t fd) { fcntl(fd, F_NOCACHE, 1); }

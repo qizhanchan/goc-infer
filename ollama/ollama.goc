@@ -62,6 +62,7 @@ type textConfig struct {
 type config struct {
 	Architectures Vec[string] `json:"architectures"`
 	Text          textConfig  `json:"text_config"`
+	Vision        visionConfig `json:"vision_config"`
 }
 
 type addedToken struct {
@@ -85,6 +86,8 @@ type tokenizer struct {
 type Model struct {
 	dir   string
 	files map[string]string
+	// Models that are GGUF files already.
+	gguf, vision string
 }
 
 // Find looks a model such as "muse-glimmer-1.5" up in Ollama's store.
@@ -123,14 +126,32 @@ func Find(name string) (Model, error) {
 	}
 	r := Model{dir: home + "/blobs/"}
 	for _, l := range m.Layers {
+		file := strings.ReplaceAll(l.Digest, ":", "-")
+		if strings.Contains(file, "/") {
+			return _, fmt.Errorf("ollama: bad digest %q", l.Digest)
+		}
+		switch l.MediaType {
+		case "application/vnd.ollama.image.model":
+			r.gguf = r.dir + file
+		case "application/vnd.ollama.image.projector":
+			r.vision = r.dir + file
+		}
 		if l.Name != "" {
-			r.files[l.Name] = strings.ReplaceAll(l.Digest, ":", "-")
+			r.files[l.Name] = file
 		}
 	}
-	if len(r.files) == 0 {
-		return _, errors.New("ollama: this model is not stored by tensor; its GGUF can be used directly")
+	if len(r.files) == 0 && r.gguf == "" {
+		return _, errors.New("ollama: this model has no weights")
 	}
 	return r, nil
+}
+
+// link puts a link to a file of Ollama's at path. The copy would be the same.
+func link(file string, path string) error {
+	if file == "" {
+		return errors.New("ollama: this model has no such part")
+	}
+	return os.Symlink(file, path)
 }
 
 func (m *const Model) read(name string) (Vec[byte], error) {
@@ -538,6 +559,12 @@ func shape(w *gguf.Writer, a string, c *const textConfig) {
 // Convert writes the text model to path and, when draft is not empty, the
 // draft model for speculative decoding to draft.
 func (m *const Model) Convert(path string, draft string) error {
+	if m.gguf != "" {
+		if draft != "" {
+			return errors.New("ollama: this model has no draft model of its own")
+		}
+		return link(m.gguf, path)
+	}
 	b, err := m.read("config.json")
 	if err != nil {
 		return err

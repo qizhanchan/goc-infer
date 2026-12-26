@@ -1,0 +1,58 @@
+package serve
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/qizhanchan/goc-infer/chat"
+	"github.com/qizhanchan/goc-infer/engine"
+	"github.com/qizhanchan/goc-infer/token"
+)
+
+func read(body string) (chat.Request, error) {
+	var q apiRequest
+	if err := json.Unmarshal([]const byte(body), &q); err != nil {
+		return _, err
+	}
+	return request(&q, true, engine.Greedy(), token.Style{})
+}
+
+func TestRequest(t *testing.T) {
+	r, err := read(`{"messages":[{"role":"developer","content":"S"},{"role":"user","content":[{"type":"text","text":"T"},
+		{"type":"image_url","image_url":{"url":"data:image/png;base64,QUJD"}}]},{"role":"assistant","content":null}],
+		"temperature":0.5,"top_k":7,"seed":-1,"stop":"X","max_completion_tokens":9,"max_tokens":3,"reasoning_effort":"none","tools":[]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Messages) != 3 || r.Messages[0].Role != "system" || r.Messages[1].Parts[0].Text != "T" || string(r.Messages[1].Parts[1].Picture) != "ABC" {
+		t.Error("the messages came out wrong")
+	}
+	if r.Sampling.Temp != 0.5 || r.Sampling.TopK != 7 || r.Sampling.TopP != 1 || r.Most != 9 || len(r.Stop) != 1 || r.Style.Think != "off" {
+		t.Error("the options came out wrong")
+	}
+}
+
+func TestRequestRefuses(t *testing.T) {
+	const m = `"messages":[{"role":"user","content":"x"}]`
+	for _, s := range [...]string{
+		`{}`,
+		`{"messages":[]}`,
+		`{"messages":[{"role":"user","content":7}]}`,
+		`{"messages":[{"role":"user","content":[{"type":"input_audio"}]}]}`,
+		`{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"http://10.0.0.1/a.png"}}]}]}`,
+		`{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"file:///etc/passwd"}}]}]}`,
+		`{"messages":[{"role":"user","content":[{"type":"image_url"}]}]}`,
+		`{"messages":[{"role":"assistant","content":"","tool_calls":[{"id":"1"}]}]}`,
+		`{` + m + `,"temperature":-0.1}`,
+		`{` + m + `,"top_p":1.5}`,
+		`{` + m + `,"n":2}`,
+		`{` + m + `,"logprobs":true}`,
+		`{` + m + `,"tools":[{"type":"function"}]}`,
+		`{` + m + `,"response_format":{"type":"json_object"}}`,
+		`{` + m + `,"stop":5}`,
+	} {
+		if _, err := read(s); err == nil {
+			t.Errorf("accepted %s", s)
+		}
+	}
+}

@@ -6,13 +6,21 @@ import (
 	"flag"
 	"fmt"
 	"math"
+	"mem"
 	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/qizhanchan/goc-infer/chat"
 	"github.com/qizhanchan/goc-infer/engine"
 	"github.com/qizhanchan/goc-infer/gguf"
+	"github.com/qizhanchan/goc-infer/metal"
 	"github.com/qizhanchan/goc-infer/ollama"
+	"github.com/qizhanchan/goc-infer/picture"
+	"github.com/qizhanchan/goc-infer/serve"
 	"github.com/qizhanchan/goc-infer/token"
 )
 
@@ -40,28 +48,31 @@ func readTokens(path string) Vec[int32] {
 
 // bench measures like llama-bench: prompt processing of p tokens, then
 // generation of n tokens from an empty cache, r times each.
-func bench(model string, p int, n int, r int) error {
-	e, err := engine.Load(model, engine.Options{Context: p + n + 64, Batch: 512})
+func bench(model string, opt engine.Options, how *const engine.Sampling, p int, n int, r int) error {
+	opt.Context = p + n + 64
+	e, err := engine.Load(model, opt)
 	if err != nil {
 		return err
 	}
-	prompt := make(Vec[int32], p)
-	for i := range prompt {
-		prompt[i] = int32((i*7919 + 13) % 50000)
+	prompt := engine.Prompt{}
+	for i := range p {
+		prompt.Tokens = append(prompt.Tokens, int32((i*7919+13)%min(50000, e.Cfg.Vocab)))
 	}
-	one := [...]int32{9707}
-	if _, err := e.Generate(prompt, 0, 1, func(t int32) bool { return true }); err != nil {
+	one := engine.Prompt{Tokens: {int32(9707 % e.Cfg.Vocab)}}
+	if _, err := e.Generate(&prompt, 1, how, func(t int32) bool { return true }); err != nil {
 		return err
 	}
 	pp, tg := Vec[float64]{}, Vec[float64]{}
 	gpu := 0.0
 	for range r {
-		s, err := e.Generate(prompt, 0, 1, func(t int32) bool { return true })
+		e.Forget()
+		s, err := e.Generate(&prompt, 1, how, func(t int32) bool { return true })
 		if err != nil {
 			return err
 		}
 		pp = append(pp, float64(p)/s.PromptSeconds)
-		s, err = e.Generate(one[:], 0, n+1, func(t int32) bool { return true })
+		e.Forget()
+		s, err = e.Generate(&one, n+1, how, func(t int32) bool { return true })
 		if err != nil {
 			return err
 		}
@@ -88,9 +99,10 @@ func bench(model string, p int, n int, r int) error {
 }
 
 // dump writes the logits of every token as float32, like tools/refdump.
-func dump(model string, tokens string, out string, batch int) error {
+func dump(model string, opt engine.Options, tokens string, out string) error {
 	v := readTokens(tokens)
-	e, err := engine.Load(model, engine.Options{Context: len(v) + 8, Batch: batch, AllLogits: true})
+	opt.Context, opt.AllLogits = len(v)+8, true
+	e, err := engine.Load(model, opt)
 	if err != nil {
 		return err
 	}
@@ -113,19 +125,23 @@ func dump(model string, tokens string, out string, batch int) error {
 	return w.Flush()
 }
 
-func prof(model string, p int, n int) error {
-	e, err := engine.Load(model, engine.Options{Context: p + n + 64, Batch: 512})
+func prof(model string, opt engine.Options, p int, n int) error {
+	opt.Context = p + n + 128
+	e, err := engine.Load(model, opt)
 	if err != nil {
 		return err
 	}
 	if n == 0 {
+		if p == 0 {
+			return e.StepBench()
+		}
 		return e.MulBench()
 	}
 	return e.Profile(p, n)
 }
 
 // tokenize prints the tokens of a text file, one id a line.
-func tokenize(model string, path string) error {
+func tokenize(model string, path string, prompt string) error {
 	f, err := gguf.Open(model)
 	if err != nil {
 		return err
@@ -134,16 +150,25 @@ func tokenize(model string, path string) error {
 	if err != nil {
 		return err
 	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	ids, err := t.Encode(string(b), true)
-	if err != nil {
-		return err
-	}
-	if t.Decode(ids) != string(b) {
-		return errors.New("tokenize: the tokens do not spell the text")
+	ids := Vec[int32]{}
+	if prompt != "" {
+		ms := Vec[token.Message]{token.Say("user", prompt)}
+		c, err := t.Chat(f.Str("general.architecture"), ms, token.Style{})
+		if err != nil {
+			return err
+		}
+		ids = move c.Tokens
+	} else {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if ids, err = t.Encode(string(b), true); err != nil {
+			return err
+		}
+		if t.Decode(ids) != string(b) {
+			return errors.New("tokenize: the tokens do not spell the text")
+		}
 	}
 	o := os.Stdout()
 	w := bufio.NewWriterSize(&o, 1<<16)
@@ -153,37 +178,52 @@ func tokenize(model string, path string) error {
 	return w.Flush()
 }
 
-// run continues a prompt (or, with chat, answers it) and prints what it gets.
-func run(model string, draft string, prompt string, chat bool, n int) error {
-	e, err := engine.Load(model, engine.Options{Context: 8192, Draft: draft})
+// tell prints how fast a reply was.
+func tell(s *const engine.Stats) {
+	w := os.Stderr()
+	fmt.Fprintf(&w, "\n\n%d prompt tokens at %.1f t/s", s.Prompt-s.Cached, float64(s.Prompt-s.Cached)/max(1e-9, s.PromptSeconds))
+	if s.Cached > 0 {
+		fmt.Fprintf(&w, " (%d more were cached)", s.Cached)
+	}
+	fmt.Fprintf(&w, ", %d tokens at %.2f t/s\n", s.Tokens, float64(max(0, s.Tokens-1))/max(1e-9, s.Seconds))
+	if s.Spec.Rounds > 0 {
+		fmt.Fprintf(&w, "%d rounds, %.2f of %.1f guesses held per round, %.1f ms GPU\n", s.Spec.Rounds, float64(s.Spec.Accepted)/float64(s.Spec.Rounds), float64(s.Spec.Drafted)/float64(s.Spec.Rounds), s.GPUSeconds*1e3/float64(s.Spec.Rounds))
+	}
+}
+
+// run continues a prompt (or, with talk, answers it) and prints what it gets,
+// structure and all.
+func run(model string, opt engine.Options, prompt string, talk bool, n int, out string, how *const engine.Sampling) error {
+	e, err := engine.Load(model, opt)
 	if err != nil {
 		return err
 	}
-	f, err := gguf.Open(model)
+	t, err := e.Tokenizer()
 	if err != nil {
 		return err
 	}
-	t, err := token.New(&f)
-	if err != nil {
-		return err
-	}
-	if chat {
-		prompt = token.Chat(e.Cfg.Arch, prompt)
-	}
-	ids, err := t.Encode(prompt, chat)
-	if err != nil {
-		return err
-	}
-	if t.AddBOS && !chat && t.BOS >= 0 {
-		all := Vec[int32]{t.BOS}
-		all = append(all, ids...)
-		ids = move all
-	}
-	if len(ids) == 0 {
-		return errors.New("the prompt is empty")
+	p := engine.Prompt{}
+	if talk {
+		ms := Vec[token.Message]{token.Say("user", prompt)}
+		c, err := t.Chat(e.Cfg.Arch, ms, token.Style{})
+		if err != nil {
+			return err
+		}
+		p.Tokens = move c.Tokens
+	} else {
+		ids, err := t.Encode(prompt, false)
+		if err != nil {
+			return err
+		}
+		p.Tokens = move ids
+		if t.AddBOS && t.BOS >= 0 {
+			p.Tokens.Insert(0, t.BOS)
+		}
 	}
 	o := os.Stdout()
-	s, err := e.Generate(ids, 0, n, func(id int32) bool {
+	made := Vec[int32]{}
+	s, err := e.Generate(&p, n, how, func(id int32) bool {
+		made = append(made, id)
 		if t.End(id) {
 			return false
 		}
@@ -193,27 +233,290 @@ func run(model string, draft string, prompt string, chat bool, n int) error {
 	if err != nil {
 		return err
 	}
+	if out != "" {
+		var b strings.Builder
+		for _, id := range made {
+			b.WriteString(strconv.Itoa(int(id)) + "\n")
+		}
+		if err := os.WriteFile(out, b.String(), 0o644); err != nil {
+			return err
+		}
+	}
+	tell(&s)
+	return nil
+}
+
+// talk holds a conversation in the terminal.
+func talk(m *chat.Model, system string, r *chat.Request) error {
+	in := os.Stdin()
+	lines := bufio.NewReader(&in)
+	o := os.Stdout()
 	w := os.Stderr()
-	fmt.Fprintf(&w, "\n\n%d prompt tokens at %.1f t/s, %d tokens at %.2f t/s\n", s.Prompt, float64(s.Prompt)/s.PromptSeconds, s.Tokens, float64(s.Tokens-1)/s.Seconds)
-	if s.Spec.Rounds > 0 {
-		fmt.Fprintf(&w, "%d rounds, %.2f of %.1f guesses held per round\n", s.Spec.Rounds, float64(s.Spec.Accepted)/float64(s.Spec.Rounds), float64(s.Spec.Drafted)/float64(s.Spec.Rounds))
+	fmt.Fprintln(&w, "/clear starts over, /image FILE adds a picture to the next message, /think off|low|medium|high|max, /exit ends")
+	start := func(r *chat.Request) {
+		r.Messages.Clear()
+		if system != "" {
+			r.Messages = append(r.Messages, chat.Say("system", system))
+		}
+	}
+	start(r)
+	next := chat.Message{Role: "user"}
+	for {
+		fmt.Fprint(&w, "\n> ")
+		line, err := lines.ReadString('\n')
+		line = strings.TrimSpace(line)
+		if err != nil && line == "" {
+			return nil // the end of the input
+		}
+		word, rest, _ := strings.Cut(line, " ")
+		rest = strings.TrimSpace(rest)
+		switch word {
+		case "":
+			continue
+		case "/exit":
+			return nil
+		case "/clear":
+			start(r)
+			next = chat.Message{Role: "user"}
+			continue
+		case "/think":
+			r.Style.Think = rest
+			continue
+		case "/image":
+			b, err := os.ReadFile(rest)
+			if err != nil {
+				fmt.Fprintln(&w, err)
+			} else {
+				next.Parts = append(next.Parts, chat.Part{Picture: move b})
+			}
+			continue
+		}
+		next.Parts = append(next.Parts, chat.Part{Text: line})
+		r.Messages = append(r.Messages, mem.Replace(&next, chat.Message{Role: "user"}))
+		thought, text := "", ""
+		s, err := m.Reply(r, func(a string, b string) bool {
+			if a != "" {
+				if thought == "" {
+					o.WriteString("\x1b[2m")
+				}
+				o.WriteString(a)
+				thought += a
+			}
+			if b != "" {
+				if text == "" && thought != "" {
+					o.WriteString("\x1b[0m\n\n")
+				}
+				o.WriteString(b)
+				text += b
+			}
+			return true
+		})
+		if text == "" && thought != "" {
+			o.WriteString("\x1b[0m")
+		}
+		if err != nil {
+			fmt.Fprintln(&w, "goc-infer:", err)
+			_ = r.Messages.Pop()
+			continue
+		}
+		tell(&s.Stats)
+		r.Messages = append(r.Messages, chat.Message{Role: "assistant", Thought: thought, Parts: {chat.Part{Text: text}}})
+		r.Sampling.Seed++
+	}
+}
+
+// see writes the embeddings of a picture as float32, or the scaled picture if
+// out ends in .ppm.
+func see(model string, file string, most int, out string) error {
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return err
+	}
+	t0 := metal.Now()
+	p, err := picture.Decode(b)
+	if err != nil {
+		return err
+	}
+	v, err := engine.LoadVision(model, most)
+	if err != nil {
+		return err
+	}
+	t1 := metal.Now()
+	q := v.Scale(&p)
+	w, h := q.W, q.H
+	t2 := metal.Now()
+	if strings.HasSuffix(out, ".ppm") {
+		d := Vec[byte](fmt.Sprintf("P6\n%d %d\n255\n", w, h))
+		d = append(d, q.Pix...)
+		return os.WriteFile(out, string(d), 0o644)
+	}
+	for i := range 3 {
+		t3 := metal.Now()
+		e, err := v.Encode(q.Pix, w, h)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("%d × %d pixels, scaled to %d × %d: %d tokens; read %.0f ms, scale %.0f ms, encode %.0f ms\n", p.W, p.H, w, h, len(e)/v.Dim, (t1-t0)*1e3, (t2-t1)*1e3, (metal.Now()-t3)*1e3)
+		if i == 0 && out != "" {
+			f, err := os.Create(out)
+			if err != nil {
+				return err
+			}
+			z := bufio.NewWriterSize(&f, 1<<20)
+			for _, x := range e {
+				u := math.Float32bits(x)
+				c := [...]byte{byte(u), byte(u >> 8), byte(u >> 16), byte(u >> 24)}
+				z.Write(c[:])
+			}
+			if err := z.Flush(); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
 
-func convert(name string, out string, draft string) error {
+func divergence(a []const float32, b []const float32) float64 {
+	top := func(v []const float32) (float64, float64) {
+		m := math.Inf(-1)
+		for _, x := range v {
+			m = max(m, float64(x))
+		}
+		s := 0.0
+		for _, x := range v {
+			s += math.Exp(float64(x) - m)
+		}
+		return m, s
+	}
+	ma, sa := top(a)
+	mb, sb := top(b)
+	d := 0.0
+	for i := range a {
+		p := float64(a[i]) - ma - math.Log(sa)
+		q := float64(b[i]) - mb - math.Log(sb)
+		d += math.Exp(p) * (p - q)
+	}
+	return d
+}
+
+// cachetest checks that the logits after a prompt do not depend on how much
+// of it was in the cache, nor on how it came there.
+func cachetest(model string, opt engine.Options, tokens string, n int, how *const engine.Sampling) error {
+	e, err := engine.Load(model, opt)
+	if err != nil {
+		return err
+	}
+	all := readTokens(tokens)
+	if len(all) < 100 {
+		return errors.New("cachetest: at least 100 tokens, please")
+	}
+	quiet := func(t int32) bool { return true }
+	for _, cut := range [...]int{1, 2, 7, 40, len(all) / 2, len(all) - 3, len(all) - 1} {
+		// The start of the text, a reply to it, and then the text again with
+		// the reply in the middle.
+		p := engine.Prompt{Tokens: slices.Clone(all[:cut])}
+		reply := Vec[int32]{}
+		e.Forget()
+		if _, err := e.Generate(&p, n, how, func(t int32) bool {
+			reply = append(reply, t)
+			return true
+		}); err != nil {
+			return err
+		}
+		q := engine.Prompt{Tokens: slices.Clone(all[:cut])}
+		q.Tokens = append(q.Tokens, reply...)
+		q.Tokens = append(q.Tokens, all[cut:]...)
+		s, err := e.Generate(&q, 0, how, quiet)
+		if err != nil {
+			return err
+		}
+		warm := e.Last()
+		// The next reply also needs a cache the draft can use.
+		w, err := e.Generate(&q, n, how, quiet)
+		if err != nil {
+			return err
+		}
+		e.Forget()
+		if _, err := e.Generate(&q, 0, how, quiet); err != nil {
+			return err
+		}
+		cold := e.Last()
+		c, err := e.Generate(&q, n, how, quiet)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("%4d of %d tokens cached: KL %.1e; %.2f and %.2f guesses held a round\n", s.Cached, s.Prompt, divergence(cold, warm),
+			float64(w.Spec.Accepted)/float64(max(1, w.Spec.Rounds)), float64(c.Spec.Accepted)/float64(max(1, c.Spec.Rounds)))
+	}
+	return nil
+}
+
+func convert(name string, out string, draft string, vision string) error {
 	m, err := ollama.Find(name)
 	if err != nil {
 		return err
 	}
+	if vision != "" {
+		if err := m.ConvertVision(vision); err != nil {
+			return err
+		}
+	}
+	if out == "" && draft == "" {
+		return nil
+	}
 	return m.Convert(out, draft)
+}
+
+func peaks(model string, opt engine.Options, tokens string) error {
+	opt.AllLogits = true
+	e, err := engine.Load(model, opt)
+	if err != nil {
+		return err
+	}
+	v := readTokens(tokens)
+	return e.Peaks(v[:min(len(v), 512)])
+}
+
+// converse runs chat and serve, which sample the way the model likes it
+// unless flags say otherwise.
+func converse(what string, model string, vision string, most int, opt engine.Options, how *const engine.Sampling, set []const string, system string, think string, addr string) error {
+	m, err := chat.Load(model, vision, most, opt)
+	if err != nil {
+		return err
+	}
+	s := m.E.Usual()
+	s.Seed = uint64(time.NowUnixNano())
+	for _, f := range set {
+		switch f {
+		case "temp":
+			s.Temp = how.Temp
+		case "top-k":
+			s.TopK = how.TopK
+		case "top-p":
+			s.TopP = how.TopP
+		case "min-p":
+			s.MinP = how.MinP
+		case "repeat":
+			s.Repeat = how.Repeat
+		case "last-n":
+			s.LastN = how.LastN
+		case "seed":
+			s.Seed = how.Seed
+		}
+	}
+	if what == "serve" {
+		name := strings.TrimSuffix(filepath.Base(model), ".gguf")
+		return serve.Run(&m, serve.Options{Addr: addr, Name: name, Key: os.Getenv("GOC_INFER_API_KEY"), Think: think, Usual: s})
+	}
+	r := chat.Request{Sampling: s, Style: token.Style{Think: think, Date: time.Now().Format("2006-01-02")}}
+	return talk(&m, system, &r)
 }
 
 func main() {
 	args := os.Args()
 	if len(args) < 3 {
 		w := os.Stderr()
-	fmt.Fprintln(&w, "usage: goc-infer run|bench|prof|dump|tokenize model.gguf [flags]\n       goc-infer import ollama-model -o model.gguf [-draft draft.gguf]")
+	fmt.Fprintln(&w, "usage: goc-infer chat|serve|run|bench|prof|dump|tokenize model.gguf [flags]\n       goc-infer import ollama-model -o model.gguf [-draft draft.gguf] [-vision vision.gguf]")
 		os.Exit(2)
 	}
 	fs := flag.NewFlagSet(args[1], flag.ExitOnError)
@@ -225,31 +528,70 @@ func main() {
 	fs.IntVar(&r, "r", 5, "repetitions")
 	tokens := ""
 	fs.StringVar(&tokens, "tokens", "", "file of token ids")
-	out := "logits.bin"
-	fs.StringVar(&out, "o", "logits.bin", "output file")
+	out := ""
+	fs.StringVar(&out, "o", "", "output file")
+	mem := 0
+	fs.IntVar(&mem, "mem", 0, "MB of memory for the weights; layers beyond it are read from the SSD each time")
+	ctx := 8192
+	fs.IntVar(&ctx, "ctx", 8192, "most tokens of a conversation")
 	prompt := ""
 	fs.StringVar(&prompt, "prompt", "", "text to continue or answer")
-	chat := false
-	fs.BoolVar(&chat, "chat", false, "wrap the prompt as a user message")
+	wrap := false
+	fs.BoolVar(&wrap, "chat", false, "wrap the prompt as a user message")
 	draft := ""
 	fs.StringVar(&draft, "draft", "", "draft model file")
+	plain := false
+	fs.BoolVar(&plain, "no-mtp", false, "do not guess ahead with the block some models have for it")
+	guesses := 0
+	fs.IntVar(&guesses, "guesses", 0, "most guesses at a time with that block (default 3)")
+	vision := ""
+	fs.StringVar(&vision, "vision", "", "vision encoder file (mmproj), for pictures")
+	pic := ""
+	fs.StringVar(&pic, "picture", "", "picture for see")
+	most := 1024
+	fs.IntVar(&most, "picture-tokens", 1024, "most tokens of a picture, up to 4096")
 	batch := 512
 	fs.IntVar(&batch, "b", 512, "most tokens evaluated at once")
+	how := engine.Greedy()
+	fs.Float64Var(&how.Temp, "temp", 0, "temperature; 0 takes the best token (default 0)")
+	fs.Float64Var(&how.TopP, "top-p", 1, "sample from the likeliest tokens that make up this much")
+	fs.Float64Var(&how.MinP, "min-p", 0, "sample from tokens at least this likely next to the best")
+	fs.Float64Var(&how.Repeat, "repeat", 1, "penalty of repeated tokens, 1 for none")
+	fs.IntVar(&how.TopK, "top-k", 0, "sample from this many tokens, 0 for all")
+	fs.IntVar(&how.LastN, "last-n", 64, "tokens that count as repeated")
+	fs.Uint64Var(&how.Seed, "seed", 0, "seed of the random choices")
+	system := ""
+	fs.StringVar(&system, "system", "", "what chat tells the model first")
+	think := ""
+	fs.StringVar(&think, "think", "", "how much chat and serve let the model think: off, low, medium, high or max")
+	addr := ""
+	fs.StringVar(&addr, "addr", "127.0.0.1:8080", "where serve listens; elsewhere than on this computer it needs an API key in GOC_INFER_API_KEY")
 	fs.Parse(args[3:])
+	set := Vec[string]{}
+	fs.Visit(func(f *flag.Flag) { set = append(set, f.Name) })
+	opt := engine.Options{Context: ctx, Batch: batch, Draft: draft, Plain: plain, Guesses: guesses, Memory: mem << 20}
 	var err error
 	switch args[1] {
+	case "chat", "serve":
+		err = converse(args[1], args[2], vision, most, opt, &how, set, system, think, addr)
 	case "bench":
-		err = bench(args[2], p, n, r)
+		err = bench(args[2], opt, &how, p, n, r)
 	case "prof":
-		err = prof(args[2], p, n)
+		err = prof(args[2], opt, p, n)
+	case "peaks":
+		err = peaks(args[2], opt, tokens)
 	case "tokenize":
-		err = tokenize(args[2], tokens)
+		err = tokenize(args[2], tokens, prompt)
+	case "cachetest":
+		err = cachetest(args[2], opt, tokens, n, &how)
+	case "see":
+		err = see(args[2], pic, most, out)
 	case "run":
-		err = run(args[2], draft, prompt, chat, n)
+		err = run(args[2], opt, prompt, wrap, n, out, &how)
 	case "import":
-		err = convert(args[2], out, draft)
+		err = convert(args[2], out, draft, vision)
 	case "dump":
-		err = dump(args[2], tokens, out, batch)
+		err = dump(args[2], opt, tokens, out)
 	default:
 		err = fmt.Errorf("unknown command %s", args[1])
 	}

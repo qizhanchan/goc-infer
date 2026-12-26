@@ -1,0 +1,22 @@
+package chat
+
+import "testing"
+
+func TestStopper(t *testing.T) {
+	stops := Vec[string]{"END", "##"}
+	s := stopper{stops: stops[:]}
+	in := [...]string{"abc", "E", "x E", "N", "D more"}
+	want := [...]string{"abc", "", "Ex ", "", ""}
+	for i, x := range in {
+		if g := s.pass(x); g != want[i] {
+			t.Errorf("after %q: %q, not %q", x, g, want[i])
+		}
+	}
+	if !s.hit {
+		t.Error("the stop string was missed")
+	}
+	s = stopper{stops: stops[:]}
+	if g := s.pass("a#") + s.pass("b") + s.pass("c##d END"); g != "a#bc" || !s.hit {
+		t.Errorf("%q", g)
+	}
+}

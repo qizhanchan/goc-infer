@@ -49,24 +49,33 @@ struct Q4K {
         return r;
     }
     static float dot(float4 a, float4 b) { return metal::dot(a, b); }
-    static float dot(device const uchar * b, short j, thread const X & x) {
+    // Several rows of X share the decoded weights D. One row takes the same
+    // way, so that it gives the same result alone and among others.
+    struct D { half4x4 lo, hi; float4 s; float2 d; };
+    static D dec(device const uchar * b, short j) {
         const uint4 w = *(device const uint4 *)(b + 16 + j * 16);
-        // The header: two halves, then the packed scales, read as words.
         const uint4 hd = *(device const uint4 *)b;
         const short g = j >> 1, k = (g & 1) * 16;
         const uint a = hd.y >> k, m = hd.z >> k, c = hd.w >> k;
-        float4 sm; // scale lo, scale hi, min lo, min hi
+        float4 sm;
         if (g < 2) sm = float4(a & 63, (a >> 8) & 63, m & 63, (m >> 8) & 63);
         else sm = float4((c & 15) | ((a >> 2) & 48), ((c >> 8) & 15) | ((a >> 10) & 48),
                          ((c >> 4) & 15) | ((m >> 2) & 48), ((c >> 12) & 15) | ((m >> 10) & 48));
         const float2 d = float2(as_type<half2>(hd.x));
         const uint4 l = w & 0x0f0f0f0fu, h = (w >> 4) & 0x0f0f0f0fu;
-        const float dl = dot(float4(as_type<uchar4>(l.x)), x.lo[0]) + dot(float4(as_type<uchar4>(l.y)), x.lo[1])
-                       + dot(float4(as_type<uchar4>(l.z)), x.lo[2]) + dot(float4(as_type<uchar4>(l.w)), x.lo[3]);
-        const float dh = dot(float4(as_type<uchar4>(h.x)), x.hi[0]) + dot(float4(as_type<uchar4>(h.y)), x.hi[1])
-                       + dot(float4(as_type<uchar4>(h.z)), x.hi[2]) + dot(float4(as_type<uchar4>(h.w)), x.hi[3]);
-        return d.x * (sm.x * dl + sm.y * dh) - d.y * (sm.z * x.sl + sm.w * x.sh);
+        D r;
+        UNROLL for (short i = 0; i < 4; i++) { r.lo[i] = half4(as_type<uchar4>(l[i])); r.hi[i] = half4(as_type<uchar4>(h[i])); }
+        r.s = sm; r.d = d;
+        return r;
     }
+    static float dotd(thread const D & d, thread const X & x) {
+        const float l = metal::dot(float4(d.lo[0]), x.lo[0]) + metal::dot(float4(d.lo[1]), x.lo[1])
+                      + metal::dot(float4(d.lo[2]), x.lo[2]) + metal::dot(float4(d.lo[3]), x.lo[3]);
+        const float h = metal::dot(float4(d.hi[0]), x.hi[0]) + metal::dot(float4(d.hi[1]), x.hi[1])
+                      + metal::dot(float4(d.hi[2]), x.hi[2]) + metal::dot(float4(d.hi[3]), x.hi[3]);
+        return d.d.x * (d.s.x * l + d.s.y * h) - d.d.y * (d.s.z * x.sl + d.s.w * x.sh);
+    }
+    static float dot(device const uchar * b, short j, thread const X & x) { return dotd(dec(b, j), x); }
     static float4x4 deq16(device const uchar * row, int k) {
         device const uchar * b = row + (k >> 8) * 144;
         const short in = k & 255;
@@ -139,6 +148,30 @@ struct NVF {
                        + metal::dot(float4(e2m1(w[2] >> 4)), x.a[6]) + metal::dot(float4(e2m1(w[3] >> 4)), x.a[7]);
         return NV * (float(ue4m3(b[2*j])) * d0 + float(ue4m3(b[2*j + 1])) * d1);
     }
+    // A lane's weights, decoded: to multiply several rows by them.
+    struct D { half4 q[8]; };
+    struct H { half4 a[8]; };
+    static H loadh(device const float * x, short j) {
+        device const packed_float4 * p = (device const packed_float4 *)(x + j * 32);
+        H r;
+        UNROLL for (short i = 0; i < 8; i++) r.a[i] = half4(float4(p[i]));
+        return r;
+    }
+    static D dec(device const uchar * b, short j) {
+        const packed_uint4 w = *(device const packed_uint4 *)(b + 4 + j * 16);
+        const float s0 = NV * float(ue4m3(b[2*j])), s1 = NV * float(ue4m3(b[2*j + 1])); // too large for halves
+        D d;
+        d.q[0] = half4(float4(e2m1(w[0])) * s0);      d.q[1] = half4(float4(e2m1(w[1])) * s0);
+        d.q[2] = half4(float4(e2m1(w[0] >> 4)) * s0); d.q[3] = half4(float4(e2m1(w[1] >> 4)) * s0);
+        d.q[4] = half4(float4(e2m1(w[2])) * s1);      d.q[5] = half4(float4(e2m1(w[3])) * s1);
+        d.q[6] = half4(float4(e2m1(w[2] >> 4)) * s1); d.q[7] = half4(float4(e2m1(w[3] >> 4)) * s1);
+        return d;
+    }
+    static float dotd(thread const D & d, device const uchar *, short, thread const H & x) {
+        float4 v = float4(d.q[0]) * float4(x.a[0]);
+        UNROLL for (short i = 1; i < 8; i++) v = fma(float4(d.q[i]), float4(x.a[i]), v);
+        return v.x + v.y + v.z + v.w;
+    }
     static float4x4 deq16(device const uchar * row, int k) {
         device const uchar * b = row + (k >> 6) * 36;
         const short s = (k & 63) >> 4;
@@ -205,6 +238,20 @@ struct BF16 {
     }
 };
 
+struct F32 {
+    static constexpr constant int SPAN = 16, BYTES = 64, STEP = 32;
+    using X = F16::X;
+    static X load(device const float * x, short j) { return F16::load(x, j); }
+    static float dot(device const uchar * b, short j, thread const X & x) {
+        device const float4 * w = (device const float4 *)b;
+        return metal::dot(w[0], x.a[0]) + metal::dot(w[1], x.a[1]) + metal::dot(w[2], x.a[2]) + metal::dot(w[3], x.a[3]);
+    }
+    static float4x4 deq16(device const uchar * row, int k) {
+        device const packed_float4 * w = (device const packed_float4 *)row + k / 4;
+        return float4x4(float4(w[0]), float4(w[1]), float4(w[2]), float4(w[3]));
+    }
+};
+
 // ---- mat-vec: y = W x ----------------------------------------------------------
 // constants: 0 cols, 1 rows; a[1] as below
 
@@ -215,19 +262,12 @@ constant int FC3 [[function_constant(3)]];
 constant int FC4 [[function_constant(4)]];
 
 #ifndef MVR
-#define MVR 4
+#define MVR 2
 #endif
-constant short MV_ROWS = MVR;
+constant short MV_ROWS = MVR; // rows of W a simdgroup takes
 
 template<typename W>
-kernel void mv(device const uchar * w [[buffer(0)]],
-               device const float * x [[buffer(1)]],
-               device       float * y [[buffer(2)]],
-               constant int * a       [[buffer(3)]],
-               uint tg   [[threadgroup_position_in_grid]],
-               ushort sg [[simdgroup_index_in_threadgroup]],
-               ushort nsg [[simdgroups_per_threadgroup]],
-               ushort lane [[thread_index_in_simdgroup]]) {
+inline void mvbody(device const uchar * w, device const float * x, device float * y, float scale, uint tg, ushort sg, ushort nsg, ushort lane) {
     const int stride = FC0 / W::SPAN * W::BYTES;
     const int r0 = (tg * nsg + sg) * MV_ROWS;
     if (r0 >= FC1) return;
@@ -243,72 +283,261 @@ kernel void mv(device const uchar * w [[buffer(0)]],
     }
     float out[MV_ROWS];
     UNROLL for (short r = 0; r < MV_ROWS; r++) out[r] = simd_sum(acc[r]);
-    if (lane < MV_ROWS) y[first + lane] = out[lane] * as_type<float>(a[1]);
+    if (lane < MV_ROWS) y[first + lane] = out[lane] * scale;
 }
 
-#define MV(name, W) template [[host_name("mv_" name)]] kernel void mv<W>(device const uchar *, device const float *, device float *, constant int *, uint, ushort, ushort, ushort);
+template<typename W>
+kernel void mv(device const uchar * w [[buffer(0)]],
+               device const float * x [[buffer(1)]],
+               device       float * y [[buffer(2)]],
+               constant int * a       [[buffer(3)]],
+               uint tg   [[threadgroup_position_in_grid]],
+               ushort sg [[simdgroup_index_in_threadgroup]],
+               ushort nsg [[simdgroups_per_threadgroup]],
+               ushort lane [[thread_index_in_simdgroup]]) {
+    mvbody<W>(w, x, y, as_type<float>(a[1]), tg, sg, nsg, lane);
+}
+
+// The matrix of one expert for each of a few rows: ids[i] is the expert of
+// row i of y, whose input is row i / a[0] of x; at says where experts are.
+template<typename W>
+kernel void mvx(device const uchar * w [[buffer(0)]],
+                device const long  * at [[buffer(1)]],
+                device const int   * ids [[buffer(2)]],
+                device const float * x [[buffer(3)]],
+                device       float * y [[buffer(4)]],
+                constant int * a       [[buffer(5)]],
+                uint2 tg  [[threadgroup_position_in_grid]],
+                ushort sg [[simdgroup_index_in_threadgroup]],
+                ushort nsg [[simdgroups_per_threadgroup]],
+                ushort lane [[thread_index_in_simdgroup]]) {
+    mvbody<W>(w + at[ids[tg.y]], x + (long)(tg.y / a[0]) * FC0, y + (long)tg.y * FC1, 1, tg.x, sg, nsg, lane);
+}
+#define MVX(name, W) template [[host_name("mvx_" name)]] kernel void mvx<W>(device const uchar *, device const long *, device const int *, device const float *, device float *, constant int *, uint2, ushort, ushort, ushort);
+MVX("q4_k", Q4K)
+MVX("q6_k", Q6K)
+MVX("q8_0", Q80)
+MVX("f16", F16)
+MVX("bf16", BF16)
+
+// The same for a few rows of X at once: a weight is read and decoded once.
+template<typename W> struct Row {
+    static float dot(device const uchar * w, device const float4 * x, int cols) {
+        float s = 0;
+        for (int k = 0; k < cols; k += 16) {
+            const float4x4 m = float4x4(W::deq16(w, k));
+            s += metal::dot(m[0], x[k / 4]) + metal::dot(m[1], x[k / 4 + 1]) + metal::dot(m[2], x[k / 4 + 2]) + metal::dot(m[3], x[k / 4 + 3]);
+        }
+        return s;
+    }
+};
+template<> struct Row<Q4K> {
+    static float dot(device const uchar * w, device const float4 * x, int cols) {
+        float s = 0;
+        for (int k = 0; k < cols; k += 256, w += 144, x += 64) {
+            const uint3 sc = *(device const packed_uint3 *)(w + 4);
+            const uint3 lo = sc & 0x3f3f3f3fu;
+            const uchar4 sl = as_type<uchar4>(lo.x), ml = as_type<uchar4>(lo.y);
+            const uchar4 sh = as_type<uchar4>((sc.z & 0x0f0f0f0fu) | ((sc.x >> 2) & 0x30303030u));
+            const uchar4 mh = as_type<uchar4>(((sc.z >> 4) & 0x0f0f0f0fu) | ((sc.y >> 2) & 0x30303030u));
+            float a = 0, b = 0;
+            UNROLL for (short q = 0; q < 4; q++) {
+                float l = 0, h = 0, xl = 0, xh = 0;
+                device const packed_uint4 * p = (device const packed_uint4 *)(w + 16 + q * 32);
+                UNROLL for (short i = 0; i < 2; i++) {
+                    const uint4 v = p[i];
+                    UNROLL for (short j = 0; j < 4; j++) {
+                        const float4 x0 = x[q * 16 + i * 4 + j], x1 = x[q * 16 + 8 + i * 4 + j];
+                        l += metal::dot(nib4(v[j]), x0); h += metal::dot(nib4(v[j] >> 4), x1);
+                        xl += x0.x + x0.y + x0.z + x0.w; xh += x1.x + x1.y + x1.z + x1.w;
+                    }
+                }
+                // blocks 2q and 2q + 1
+                const float2 s2 = q < 2 ? float2(sl[2*q], sl[2*q+1]) : float2(sh[2*q-4], sh[2*q-3]);
+                const float2 m2 = q < 2 ? float2(ml[2*q], ml[2*q+1]) : float2(mh[2*q-4], mh[2*q-3]);
+                a += s2.x * l + s2.y * h; b += m2.x * xl + m2.y * xh;
+            }
+            const half2 d = *(device const half2 *)w;
+            s += d.x * a - d.y * b;
+        }
+        return s;
+    }
+};
+
+// mv for matrices with short rows: a thread takes a whole row, for each of a
+// few rows of x.
+template<typename W>
+kernel void mvt(device const uchar * w [[buffer(0)]],
+                device const float4 * x [[buffer(1)]],
+                device       float * y [[buffer(2)]],
+                constant int * a       [[buffer(3)]],
+                uint2 i [[thread_position_in_grid]]) {
+    if ((int)i.x >= FC1) return;
+    w += (long)i.x * (FC0 / W::SPAN * W::BYTES);
+    x += (long)i.y * (FC0 / 4);
+    y[(long)i.y * FC1 + i.x] = Row<W>::dot(w, x, FC0) * as_type<float>(a[1]);
+}
+#define MVT(name, W) template [[host_name("mvt_" name)]] kernel void mvt<W>(device const uchar *, device const float4 *, device float *, constant int *, uint2);
+MVT("q4_k", Q4K)
+MVT("q6_k", Q6K)
+MVT("nvfp4", NVF)
+MVT("q8_0", Q80)
+MVT("f16", F16)
+MVT("bf16", BF16)
+MVT("f32", F32)
+
+struct NoDec { };
+template<typename W> struct Dec {
+    using D = NoDec;
+    using X = typename W::X;
+    static X load(device const float * x, short j) { return W::load(x, j); }
+    static D dec(device const uchar *, short) { return D(); }
+    static float dotd(thread const D &, device const uchar * b, short j, thread const typename W::X & x) { return W::dot(b, j, x); }
+};
+template<> struct Dec<NVF> {
+    using D = NVF::D;
+    using X = NVF::H;
+    static X load(device const float * x, short j) { return NVF::loadh(x, j); }
+    static D dec(device const uchar * b, short j) { return NVF::dec(b, j); }
+    static float dotd(thread const D & d, device const uchar * b, short j, thread const NVF::H & x) { return NVF::dotd(d, b, j, x); }
+};
+
+template<> struct Dec<Q4K> {
+    using D = Q4K::D;
+    using X = Q4K::X;
+    static X load(device const float * x, short j) { return Q4K::load(x, j); }
+    static D dec(device const uchar * b, short j) { return Q4K::dec(b, j); }
+    static float dotd(thread const D & d, device const uchar *, short, thread const X & x) { return Q4K::dotd(d, x); }
+};
+
+// R rows of W per simdgroup: fewer when X has more, or registers run out.
+template<typename W, int N, int R>
+kernel void mvn(device const uchar * w [[buffer(0)]],
+                device const float * x [[buffer(1)]],
+                device       float * y [[buffer(2)]],
+                constant int * a       [[buffer(3)]],
+                uint tg   [[threadgroup_position_in_grid]],
+                ushort sg [[simdgroup_index_in_threadgroup]],
+                ushort nsg [[simdgroups_per_threadgroup]],
+                ushort lane [[thread_index_in_simdgroup]]) {
+    const int stride = FC0 / W::SPAN * W::BYTES;
+    const int r0 = (tg * nsg + sg) * R;
+    if (r0 >= FC1) return;
+    const int first = min(r0, FC1 - R);
+    w += (long)first * stride;
+    constexpr short per = 32 / W::STEP;
+    const short j = lane % per;
+    float acc[R][N] = {{0}};
+    for (int sb = lane / per; sb < FC0 / W::SPAN; sb += W::STEP) {
+        typename Dec<W>::X xs[N];
+        UNROLL for (short i = 0; i < N; i++) xs[i] = Dec<W>::load(x + i * FC0 + sb * W::SPAN, j);
+        device const uchar * b = w + sb * W::BYTES;
+        UNROLL for (short r = 0; r < R; r++) {
+            const typename Dec<W>::D d = Dec<W>::dec(b + r * stride, j);
+            UNROLL for (short i = 0; i < N; i++) acc[r][i] += Dec<W>::dotd(d, b + r * stride, j, xs[i]);
+        }
+    }
+    UNROLL for (short i = 0; i < N; i++) {
+        if (i >= a[0]) break;
+        float out[R];
+        UNROLL for (short r = 0; r < R; r++) out[r] = simd_sum(acc[r][i]);
+        if (lane < R) y[(long)i * FC1 + first + lane] = out[lane] * as_type<float>(a[1]);
+    }
+}
+#define MVN2(name, W, N, P, R) template [[host_name(P #N "_" name)]] kernel void mvn<W, N, R>(device const uchar *, device const float *, device float *, constant int *, uint, ushort, ushort, ushort);
+#define MVN1(name, W, N) MVN2(name, W, N, "mv", 4) MVN2(name, W, N, "mw", 2)
+#define MV(name, W) template [[host_name("mv_" name)]] kernel void mv<W>(device const uchar *, device const float *, device float *, constant int *, uint, ushort, ushort, ushort); MVN1(name, W, 2) MVN1(name, W, 3) MVN1(name, W, 4) MVN1(name, W, 6) MVN1(name, W, 8)
 MV("q4_k", Q4K)
 MV("q6_k", Q6K)
 MV("nvfp4", NVF)
 MV("q8_0", Q80)
 MV("f16", F16)
 MV("bf16", BF16)
+MV("f32", F32)
 
 // ---- mat-mat: Y[n][rows] = X[n][cols] W^T, on the neural accelerators ----------
 // constants: 0 cols, 1 rows; a[0] = n, a[1] a scale of the whole matrix (float bits)
 
-constant int MM_R = 64, MM_K = 32;
+constant int MM_R = 64;
 
 // MM_N rows of X are multiplied at a time: few for the short batches of
 // speculative decoding, many for prompts.
-template<typename W, int MM_N>
-kernel void mm(device const uchar * w [[buffer(0)]],
-               device       float * x [[buffer(1)]],
-               device       float * y [[buffer(2)]],
-               constant int * a       [[buffer(3)]],
-               threadgroup half * tile [[threadgroup(0)]],
-               uint2 tg [[threadgroup_position_in_grid]],
-               ushort t [[thread_index_in_threadgroup]]) {
-    const int n = a[0];
+template<typename W, int MM_N, typename T, int MM_K>
+inline void mmbody(device const uchar * w, device T * x, device float * y, int n, int n0, int r0, float scale, threadgroup half * tile, ushort t) {
     const int stride = FC0 / W::SPAN * W::BYTES;
-    const int r0 = tg.y * MM_R, n0 = tg.x * MM_N;
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         MM_N, MM_R, MM_K, false, true, true,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
 
     using TA = tensor<threadgroup half, extents<int, MM_K, MM_R>, tensor_inline>;
-    using TB = tensor<device float, dextents<int, 2>, tensor_inline>;
+    using TB = tensor<device T, dextents<int, 2>, tensor_inline>;
     TA wt(tile, extents<int, MM_K, MM_R>());
     auto c = op.template get_destination_cooperative_tensor<TB, TA, float>();
     UNROLL for (ushort i = 0; i < c.get_capacity(); i++) c[i] = 0;
 
-    // 128 threads each decode 16 weights: one of 64 rows, one half of 32 columns.
+    // 128 threads each decode a half of the columns of one of 64 rows.
     const int row = r0 + (t >> 1);
-    const int kh = (t & 1) * 16;
+    const int kh = (t & 1) * (MM_K / 2);
     threadgroup half4x4 * out = (threadgroup half4x4 *)(tile + (t >> 1) * MM_K + kh);
     device const uchar * wr = w + (long)min(row, FC1 - 1) * stride;
     for (int k = 0; k < FC0; k += MM_K) {
-        *out = half4x4(W::deq16(wr, k + kh));
+        UNROLL for (short i = 0; i < MM_K / 32; i++) out[i] = half4x4(W::deq16(wr, k + kh + i * 16));
         threadgroup_barrier(mem_flags::mem_threadgroup);
         TB xt(x + (long)n0 * FC0 + k, dextents<int, 2>(MM_K, n - n0), array<int, 2>({1, FC0}));
         op.run(xt, wt, c);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    UNROLL for (ushort i = 0; i < c.get_capacity(); i++) c[i] *= as_type<float>(a[1]);
+    UNROLL for (ushort i = 0; i < c.get_capacity(); i++) c[i] *= scale;
     tensor<device float, dextents<int, 2>, tensor_inline> yt(
         y + (long)n0 * FC1 + r0, dextents<int, 2>(min(MM_R, FC1 - r0), min(MM_N, n - n0)), array<int, 2>({1, FC1}));
     c.store(yt);
 }
 
-#define MM1(name, W, N) template [[host_name("mm" #N "_" name)]] kernel void mm<W, N>(device const uchar *, device float *, device float *, constant int *, threadgroup half *, uint2, ushort);
-#define MM(name, W) MM1(name, W, 16) MM1(name, W, 32) MM1(name, W, 64) MM1(name, W, 128)
+template<typename W, int MM_N, typename T, int MM_K>
+kernel void mm(device const uchar * w [[buffer(0)]],
+               device           T * x [[buffer(1)]],
+               device       float * y [[buffer(2)]],
+               constant int * a       [[buffer(3)]],
+               threadgroup half * tile [[threadgroup(0)]],
+               uint2 tg [[threadgroup_position_in_grid]],
+               ushort t [[thread_index_in_threadgroup]]) {
+    // one tile of X at a time, to keep it cached
+    mmbody<W, MM_N, T, MM_K>(w, x, y, a[0], tg.y * MM_N, tg.x * MM_R, as_type<float>(a[1]), tile, t);
+}
+
+// The matrices of experts: part i is .z rows from row .y on, for expert .x.
+template<typename W, int MM_N>
+kernel void mmx(device const uchar * w [[buffer(0)]],
+                device const long  * at [[buffer(1)]],
+                device const int4  * parts [[buffer(2)]],
+                device        half * x [[buffer(3)]],
+                device       float * y [[buffer(4)]],
+                threadgroup half * tile [[threadgroup(0)]],
+                uint2 tg [[threadgroup_position_in_grid]],
+                ushort t [[thread_index_in_threadgroup]]) {
+    const int4 p = parts[tg.y];
+    if (p.z == 0) return;
+    mmbody<W, MM_N, half, 64>(w + at[p.x], x + (long)p.y * FC0, y + (long)p.y * FC1, p.z, 0, tg.x * MM_R, 1, tile, t);
+}
+#define MMX1(name, W, N) template [[host_name("mmx" #N "_" name)]] kernel void mmx<W, N>(device const uchar *, device const long *, device const int4 *, device half *, device float *, threadgroup half *, uint2, ushort);
+#define MMX(name, W) MMX1(name, W, 8) MMX1(name, W, 32)
+MMX("q4_k", Q4K)
+MMX("q6_k", Q6K)
+MMX("q8_0", Q80)
+MMX("f16", F16)
+MMX("bf16", BF16)
+
+#define MM1(name, W, N) MM2(name, W, N, "mm", float, 32) MM2(name, W, N, "mh", half, 32) MM2(name, W, N, "mj", half, 64)
+#define MM2(name, W, N, P, T, K) template [[host_name(P #N "_" name)]] kernel void mm<W, N, T, K>(device const uchar *, device T *, device float *, constant int *, threadgroup half *, uint2, ushort);
+#define MM(name, W) MM1(name, W, 8) MM1(name, W, 16) MM1(name, W, 32) MM1(name, W, 64) MM1(name, W, 128)
 MM("q4_k", Q4K)
 MM("q6_k", Q6K)
 MM("nvfp4", NVF)
 MM("q8_0", Q80)
 MM("f16", F16)
 MM("bf16", BF16)
+MM("f32", F32)
 
 // ---- embedding lookup ----------------------------------------------------------
 // constants: 0 cols; a[1] a scale of the whole matrix
@@ -335,6 +564,7 @@ EMBED("nvfp4", NVF)
 EMBED("q8_0", Q80)
 EMBED("f16", F16)
 EMBED("bf16", BF16)
+EMBED("f32", F32)
 
 // ---- normalization ---------------------------------------------------------------
 // One threadgroup per token.
@@ -639,6 +869,14 @@ kernel void argmax(device const float * l [[buffer(0)]],
     tok[row] = i;
 }
 
+// a[0] is the number of vectors.
+kernel void tohalf(device const float4 * x [[buffer(0)]],
+                   device       half4 * y [[buffer(1)]],
+                   constant int * a [[buffer(2)]],
+                   uint i [[thread_position_in_grid]]) {
+    if ((int)i < a[0]) y[i] = half4(clamp(x[i], -65504.0f, 65504.0f));
+}
+
 // ---- the DFlash2 draft model -----------------------------------------------------------------
 
 // Copies the residual of n rows into tap k of the features.
@@ -708,4 +946,299 @@ kernel void top16(device const float * l [[buffer(0)]],
         if (i == bi) next++;
         if (t == 0) { id[row * 16 + k] = bi; val[row * 16 + k] = bv; }
     }
+}
+
+// ---- the vision encoder ------------------------------------------------------------------------
+
+// The embedding of patches: y[p][e] += (w0 + w1)[e] · x[p], where y starts as
+// the embedding of the position. The two halves of the weights are for two
+// frames of a video, which a picture fills with the same.
+// a: numbers of a patch, width, patches
+kernel void patch(device const packed_float4 * w0 [[buffer(0)]],
+                  device const packed_float4 * w1 [[buffer(1)]],
+                  device const packed_float4 * x [[buffer(2)]],
+                  device       float * y [[buffer(3)]],
+                  constant int * a [[buffer(4)]],
+                  uint2 i [[thread_position_in_grid]]) {
+    const int n = a[0] / 4;
+    if ((int)i.x >= a[1] || (int)i.y >= a[2]) return;
+    w0 += (long)i.x * n; w1 += (long)i.x * n; x += (long)i.y * n;
+    float s = 0;
+    for (int k = 0; k < n; k++) s += dot(float4(w0[k]) + float4(w1[k]), float4(x[k]));
+    y[(long)i.y * a[1] + i.x] += s;
+}
+
+// Layer norm of each row, after adding y and its bias b if FC1 is set.
+// constants: 0 width, 1 add; a[0] eps
+kernel void lnorm(device       float4 * x [[buffer(0)]],
+                  device const float4 * y [[buffer(1)]],
+                  device const float4 * b [[buffer(2)]],
+                  device       float4 * h [[buffer(3)]],
+                  device const float4 * w [[buffer(4)]],
+                  device const float4 * c [[buffer(5)]],
+                  constant int * a [[buffer(6)]],
+                  threadgroup float * part [[threadgroup(0)]],
+                  uint tg [[threadgroup_position_in_grid]],
+                  ushort t [[thread_index_in_threadgroup]],
+                  ushort nt [[threads_per_threadgroup]],
+                  ushort sg [[simdgroup_index_in_threadgroup]],
+                  ushort nsg [[simdgroups_per_threadgroup]]) {
+    const int n = FC0 / 4;
+    const long base = (long)tg * n;
+    x += base; y += base; h += base;
+    float s = 0;
+    for (int i = t; i < n; i += nt) {
+        float4 v = x[i];
+        if (FC1) { v += y[i] + b[i]; x[i] = v; }
+        s += dot(v, float4(1));
+    }
+    part[sg] = simd_sum(s);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mean = 0;
+    for (ushort i = 0; i < nsg; i++) mean += part[i];
+    mean /= FC0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    s = 0;
+    for (int i = t; i < n; i += nt) { const float4 v = x[i] - mean; s += dot(v, v); }
+    part[sg] = simd_sum(s);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    s = 0;
+    for (ushort i = 0; i < nsg; i++) s += part[i];
+    s = rsqrt(s / FC0 + as_type<float>(a[0]));
+    for (int i = t; i < n; i += nt) h[i] = (x[i] - mean) * s * w[i] + c[i];
+}
+
+// Adds the bias, rotates (queries and keys) and converts to half. The first
+// half of a head turns with the column of the patch, the second with its row.
+// constants: 0 head size, 1 rotate; a: width, rows; at: column and row of each patch
+kernel void vrope(device const float2 * x [[buffer(0)]],
+                  device const float2 * b [[buffer(1)]],
+                  device const float  * freq [[buffer(2)]],
+                  device const int2   * at [[buffer(3)]],
+                  device       half2  * y [[buffer(4)]],
+                  constant int * a [[buffer(5)]],
+                  uint i [[thread_position_in_grid]]) {
+    const int w = a[0] / 2, r = i / w, c = i % w;
+    if (r >= a[1]) return;
+    float2 v = x[i] + b[c];
+    if (FC1) {
+        const int k = c % (FC0 / 2), q = FC0 / 4;
+        float co; const float si = sincos((k < q ? at[r].x : at[r].y) * freq[k % q], co);
+        v = float2(v.x * co - v.y * si, v.x * si + v.y * co);
+    }
+    y[i] = half2(v);
+}
+
+// Attention among the patches from a[0] up to a[1]. One threadgroup per head
+// and 32 patches; the rows after a[1] are never used but must exist.
+// a: from, to, width; VD is the size of a head
+template<int VD>
+kernel void vattn(device half  * q [[buffer(0)]],
+                  device half  * k [[buffer(1)]],
+                  device half  * v [[buffer(2)]],
+                  device float * o [[buffer(3)]],
+                  constant int * a [[buffer(4)]],
+                  threadgroup half * pt [[threadgroup(0)]], // AM_Q × AM_K, then floats
+                  uint2 tg [[threadgroup_position_in_grid]],
+                  ushort sg [[simdgroup_index_in_threadgroup]],
+                  ushort t [[thread_index_in_threadgroup]],
+                  ushort lane [[thread_index_in_simdgroup]]) {
+    using namespace mpp::tensor_ops;
+    const int w = a[2], n0 = a[0] + tg.y * AM_Q, end = a[1], h = tg.x * VD;
+    threadgroup float * st = (threadgroup float *)(pt + AM_Q * AM_K);
+    threadgroup float * top = st + AM_Q * AM_K, * sum = top + AM_Q, * fac = sum + AM_Q;
+    if (t < AM_Q) { top[t] = -INFINITY; sum[t] = 0; }
+    constexpr auto ds = matmul2d_descriptor(AM_Q, AM_K, VD % 16 ? static_cast<int>(dynamic_extent) : VD, false, true, true);
+    constexpr auto dv = matmul2d_descriptor(AM_Q, VD, AM_K, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<ds, execution_simdgroups<4>> ms;
+    matmul2d<dv, execution_simdgroups<4>> mv;
+    using TG = tensor<threadgroup half, dextents<int, 2>, tensor_inline>;
+    using TC = tensor<device half, dextents<int, 2>, tensor_inline>;
+    const array<int, 2> far({1, w});
+    TC qm(q + (long)n0 * w + h, dextents<int, 2>(VD, AM_Q), far);
+    TG pm(pt, dextents<int, 2>(AM_K, AM_Q));
+    tensor<threadgroup float, dextents<int, 2>, tensor_inline> sm(st, dextents<int, 2>(AM_K, AM_Q));
+    auto acc = mv.template get_destination_cooperative_tensor<TG, TC, float>();
+    UNROLL for (ushort i = 0; i < acc.get_capacity(); i++) acc[i] = 0;
+    const float scale = rsqrt((float)VD);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = a[0]; i < end; i += AM_K) {
+        {
+            auto sc = ms.template get_destination_cooperative_tensor<TC, TC, float>();
+            TC km(k + (long)i * w + h, dextents<int, 2>(VD, AM_K), far);
+            ms.run(qm, km, sc);
+            sc.store(sm);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        UNROLL for (short r = 0; r < AM_Q / 4; r++) {
+            const short row = sg * (AM_Q / 4) + r;
+            float2 e = *(threadgroup const float2 *)(st + row * AM_K + lane * 2) * scale;
+            e = select(e, float2(-INFINITY), i + lane * 2 + int2(0, 1) >= end);
+            const float old = top[row], m = max(old, simd_max(max(e.x, e.y)));
+            e = exp(e - m);
+            const float f = exp(old - m), s = simd_sum(e.x + e.y);
+            *(threadgroup half2 *)(pt + row * AM_K + lane * 2) = half2(e);
+            if (lane == 0) { top[row] = m; fac[row] = f; sum[row] = sum[row] * f + s; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        UNROLL for (ushort j = 0; j < acc.get_capacity(); j++) acc[j] *= fac[acc.get_multidimensional_index(j)[1]];
+        TC vm(v + (long)i * w + h, dextents<int, 2>(VD, AM_K), far);
+        mv.run(pm, vm, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    UNROLL for (ushort j = 0; j < acc.get_capacity(); j++) {
+        const auto ix = acc.get_multidimensional_index(j);
+        const int r = ix[1], c = ix[0];
+        if (n0 + r >= end || c >= VD) continue;
+        o[(long)(n0 + r) * w + h + c] = acc[j] / sum[r];
+    }
+}
+
+template [[host_name("vattn96")]] kernel void vattn<96>(device half *, device half *, device half *, device float *, constant int *, threadgroup half *, uint2, ushort, ushort, ushort);
+template [[host_name("vattn72")]] kernel void vattn<72>(device half *, device half *, device half *, device float *, constant int *, threadgroup half *, uint2, ushort, ushort, ushort);
+
+// vrope for encoders that rotate number i of a head with number i + half of
+// it, first by row and then by column.
+// a: width, rows, how far apart rows of x are, where in them to start
+kernel void vrope2(device const float * x [[buffer(0)]],
+                   device const float * b [[buffer(1)]],
+                   device const float * freq [[buffer(2)]],
+                   device const int2  * at [[buffer(3)]],
+                   device       half  * y [[buffer(4)]],
+                   constant int * a [[buffer(5)]],
+                   uint i [[thread_position_in_grid]]) {
+    const int w = a[0] / 2, r = i / w, half_ = FC0 / 2, k = i % w % half_, c = i % w / half_ * FC0 + k;
+    if (r >= a[1]) return;
+    x += (long)r * a[2] + a[3] + c; b += a[3] + c; y += (long)r * a[0] + c;
+    float2 v(x[0] + b[0], x[half_] + b[half_]);
+    if (FC1) {
+        const int q = FC0 / 4;
+        float co; const float si = sincos((k < q ? at[r].y : at[r].x) * freq[k % q], co);
+        v = float2(v.x * co - v.y * si, v.x * si + v.y * co);
+    }
+    y[0] = v.x; y[half_] = v.y;
+}
+
+inline float4 erf4(float4 x) {
+    const float4 t = abs(x), s = x * x;
+    float4 r = fma(-1.72853470e-5f, t, 3.83197126e-4f);
+    r = fma(r, s, fma(-3.88396438e-3f, t, 2.42546219e-2f));
+    r = fma(r, t, -1.06777877e-1f);
+    r = fma(r, t, -6.34846687e-1f);
+    r = fma(r, t, -1.28717512e-1f);
+    r = fma(r, t, -t);
+    const float4 big = copysign(1.0f - exp(r), x);
+    r = -5.96761703e-4f;
+    r = fma(r, s, 4.99119423e-3f);
+    r = fma(r, s, -2.67681349e-2f);
+    r = fma(r, s, 1.12819925e-1f);
+    r = fma(r, s, -3.76125336e-1f);
+    r = fma(r, s, 1.28379166e-1f);
+    return select(fma(r, x, x), big, t > 0.927734375f);
+}
+
+// x = gelu(x + b); without b if constant 1 is 0.
+// constants: 0 width, 1 bias, 2 the approximation by tanh; a[0] number of vectors
+kernel void gelu(device float4 * x [[buffer(0)]],
+                 device const float4 * b [[buffer(1)]],
+                 constant int * a [[buffer(2)]],
+                 uint i [[thread_position_in_grid]]) {
+    if ((int)i >= a[0]) return;
+    float4 v = x[i];
+    if (FC1) v += b[i % (FC0 / 4)];
+    x[i] = 0.5f * v * (1.0f + (FC2 ? tanh(clamp(0.7978845608f * (v + 0.044715f * v * v * v), -20.0f, 20.0f)) : erf4(v * M_SQRT1_2_F)));
+}
+
+// Puts 2 × 2 patches into one row: y[o][c * 4 + s] = x[from[o * 4 + s]][c].
+// a: width of x, rows of y
+kernel void gather4(device const float * x [[buffer(0)]],
+                    device const int4  * from [[buffer(1)]],
+                    device       float4 * y [[buffer(2)]],
+                    constant int * a [[buffer(3)]],
+                    uint i [[thread_position_in_grid]]) {
+    const int o = i / a[0], c = i % a[0];
+    if (o >= a[1]) return;
+    const int4 f = from[o];
+    y[i] = float4(x[(long)f.x * a[0] + c], x[(long)f.y * a[0] + c], x[(long)f.z * a[0] + c], x[(long)f.w * a[0] + c]);
+}
+
+// ---- mixture of experts ----------------------------------------------------------------------------
+
+// Picks the FC1 best of FC0 experts for each token. ids and weights go by
+// token; at says in which row the output of each pair of them will be.
+kernel void route(device const float * l [[buffer(0)]],
+                  device       int   * ids [[buffer(1)]],
+                  device       float * weight [[buffer(2)]],
+                  device       int   * at [[buffer(3)]],
+                  constant int * a [[buffer(4)]],
+                  uint i [[thread_position_in_grid]]) {
+    if ((int)i >= a[0]) return;
+    l += (long)i * FC0; ids += (long)i * FC1; weight += (long)i * FC1; at += (long)i * FC1;
+    float v[16]; int id[16];
+    for (int k = 0; k < FC1; k++) { v[k] = -INFINITY; id[k] = k; }
+    for (int e = 0; e < FC0; e++) {
+        const float x = l[e];
+        if (!(x > v[FC1 - 1])) continue;
+        int j = FC1 - 1;
+        for (; j > 0 && x > v[j - 1]; j--) { v[j] = v[j - 1]; id[j] = id[j - 1]; }
+        v[j] = x; id[j] = e;
+    }
+    // A softmax of all, then divided by the sum of the best: a softmax of the best.
+    float sum = 0;
+    for (int k = 0; k < FC1; k++) sum += exp(v[k] - v[0]);
+    for (int k = 0; k < FC1; k++) { ids[k] = id[k]; weight[k] = exp(v[k] - v[0]) / sum * as_type<float>(a[1]); at[k] = i * FC1 + k; }
+}
+
+// Orders the pairs of token and expert by expert, and cuts the rows of each
+// expert into parts of at most FC2. One thread per expert, of FC0.
+// a: pairs, parts there is room for
+kernel void sortx(device const int  * ids [[buffer(0)]],
+                  device       int  * at [[buffer(1)]],
+                  device       int  * tok [[buffer(2)]],
+                  device       int4 * parts [[buffer(3)]],
+                  constant int * a [[buffer(4)]],
+                  threadgroup int * first [[threadgroup(0)]],
+                  ushort t [[thread_index_in_threadgroup]]) {
+    int n = 0;
+    for (int i = 0; i < a[0]; i++) n += ids[i] == t;
+    first[t] = n;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t == 0) {
+        int sum = 0, p = 0;
+        for (int e = 0; e < FC0; e++) {
+            const int c = first[e];
+            first[e] = sum;
+            for (int k = 0; k < c; k += FC2) parts[p++] = int4(e, sum + k, min(FC2, c - k), 0);
+            sum += c;
+        }
+        for (; p < a[1]; p++) parts[p] = int4(0);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int r = first[t];
+    for (int i = 0; i < a[0]; i++) if (ids[i] == t) { at[i] = r; tok[r] = i / FC1; r++; }
+}
+
+// y[r] = x[from[r]] in halves. a: width, rows
+kernel void takex(device const float4 * x [[buffer(0)]],
+                  device const int    * from [[buffer(1)]],
+                  device       half4  * y [[buffer(2)]],
+                  constant int * a [[buffer(3)]],
+                  uint i [[thread_position_in_grid]]) {
+    const int w = a[0] / 4, r = i / w;
+    if (r >= a[1]) return;
+    y[i] = half4(clamp(x[(long)from[r] * w + i % w], -65504.0f, 65504.0f));
+}
+
+// y[t] = the sum of what the FC1 experts of token t say, by weight. a: width, tokens
+kernel void mergex(device const float4 * x [[buffer(0)]],
+                   device const float  * weight [[buffer(1)]],
+                   device const int    * at [[buffer(2)]],
+                   device       float4 * y [[buffer(3)]],
+                   constant int * a [[buffer(4)]],
+                   uint i [[thread_position_in_grid]]) {
+    const int w = a[0] / 4, t = i / w, c = i % w;
+    if (t >= a[1]) return;
+    float4 s = 0;
+    for (int k = 0; k < FC1; k++) s += weight[t * FC1 + k] * x[(long)at[t * FC1 + k] * w + c];
+    y[i] = s;
 }

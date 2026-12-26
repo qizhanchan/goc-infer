@@ -1,19 +1,385 @@
 package token
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+	"unicode/utf8"
+)
 
-// Chat wraps a user message the way a model was trained to see it, up to
-// where the reply starts. Control sequences in the message are broken, so
-// that text cannot pose as structure.
-func Chat(arch string, user string) string {
-	user = strings.ReplaceAll(user, "<|", "< |")
-	if arch == "muse-glimmer" {
-		return "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\n" +
-			"Knowledge cutoff: 2026-02-28.\n\nReasoning strength: 8.\n\n" +
-			"Use the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n" +
-			"- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n" +
-			"- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n" +
-			"\n# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|><|start|>user<|message|>" + user + "<|eot|><|start|>assistant"
+// A Part of a message is text or, when Image is not 0, an image that takes
+// that many tokens.
+type Part struct {
+	Text  string
+	Image int
+}
+
+// A Message is one turn. Thought is the reasoning before an assistant's reply.
+type Message struct {
+	Role    string // system, user or assistant
+	Thought string
+	Parts   Vec[Part]
+}
+
+// Say makes a message of text.
+func Say(role string, text string) Message {
+	return Message{Role: role, Parts: {Part{Text: text}}}
+}
+
+func (m *const Message) text() string {
+	var b strings.Builder
+	for _, p := range m.Parts {
+		b.WriteString(p.Text)
 	}
-	return "<|im_start|>user\n" + user + "<|im_end|>\n<|im_start|>assistant\n"
+	return b.String()
+}
+
+// Style says how to ask for a reply.
+type Style struct {
+	Think string // off, low, medium, high, or max; "" is off
+	Date  string // told to models that expect it, if not empty
+}
+
+// Strength is how Muse is told how much to think.
+func (s Style) strength() (int, error) {
+	switch s.Think {
+	case "", "off":
+		return 8, nil
+	case "low":
+		return 8, nil
+	case "medium":
+		return 32, nil
+	case "high":
+		return 256, nil
+	case "max":
+		return 512, nil
+	}
+	return 0, fmt.Errorf("token: think %q is not off, low, medium, high or max", s.Think)
+}
+
+// A Chat is a conversation as tokens; Images are where its images start.
+type Chat struct {
+	Tokens Vec[int32]
+	Images Vec[int]
+}
+
+// A script puts structure and text together. Text never becomes structure:
+// only mark makes special tokens.
+type script struct {
+	pic  [3]string // before a picture, for each of its tokens, and after it
+	t    *const Tokenizer
+	out  Chat
+	text strings.Builder
+}
+
+func (s *script) say(x string) { s.text.WriteString(x) }
+
+func (s *script) flush() error {
+	x := s.text.String()
+	s.text.Reset()
+	return s.t.plain(x, &s.out.Tokens)
+}
+
+func (s *script) mark(name string) error {
+	if err := s.flush(); err != nil {
+		return err
+	}
+	id := s.t.Special(name)
+	if id < 0 {
+		return fmt.Errorf("token: the model has no token %s", name)
+	}
+	s.out.Tokens = append(s.out.Tokens, id)
+	return nil
+}
+
+func (s *script) parts(m *const Message) error {
+	for _, p := range m.Parts {
+		if p.Image <= 0 {
+			s.say(p.Text)
+			continue
+		}
+		if err := s.mark(s.pic[0]); err != nil {
+			return err
+		}
+		id := s.t.Special(s.pic[1])
+		if id < 0 {
+			return fmt.Errorf("token: the model takes no images")
+		}
+		s.out.Images = append(s.out.Images, len(s.out.Tokens))
+		for range p.Image {
+			s.out.Tokens = append(s.out.Tokens, id)
+		}
+		if err := s.mark(s.pic[2]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *script) muse(ms []const Message, st Style) error {
+	strength, err := st.strength()
+	if err != nil {
+		return err
+	}
+	if err := s.mark("<|begin_of_text|>"); err != nil {
+		return err
+	}
+	if err := s.mark("<|start|>"); err != nil {
+		return err
+	}
+	s.say("system")
+	if err := s.mark("<|message|>"); err != nil {
+		return err
+	}
+	s.say("You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\n")
+	if st.Date != "" {
+		s.say("Current date: " + st.Date + ".\n\n")
+	}
+	if len(ms) > 0 && ms[0].Role == "system" {
+		s.say(ms[0].text() + "\n\n")
+	}
+	s.say(fmt.Sprintf("Reasoning strength: %d.\n\n", strength))
+	s.say("Use the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n" +
+		"- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n" +
+		"- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n" +
+		"\n# Valid recipients: \"self\", \"commentary\", \"user\".")
+	if err := s.mark("<|eot|>"); err != nil {
+		return err
+	}
+	for i := range ms {
+		m := &ms[i]
+		if i == 0 && m.Role == "system" {
+			continue // said above
+		}
+		if m.Thought != "" && m.Role == "assistant" {
+			if err := s.mark("<|start|>"); err != nil {
+				return err
+			}
+			s.say("assistant to=self")
+			if err := s.mark("<|message|>"); err != nil {
+				return err
+			}
+			s.say(m.Thought)
+			if err := s.mark("<|eom|>"); err != nil {
+				return err
+			}
+		}
+		if err := s.mark("<|start|>"); err != nil {
+			return err
+		}
+		if m.Role == "assistant" {
+			s.say("assistant to=user")
+		} else {
+			s.say(m.Role)
+		}
+		if err := s.mark("<|message|>"); err != nil {
+			return err
+		}
+		if err := s.parts(m); err != nil {
+			return err
+		}
+		if err := s.mark("<|eot|>"); err != nil {
+			return err
+		}
+	}
+	if err := s.mark("<|start|>"); err != nil {
+		return err
+	}
+	s.say("assistant")
+	return s.flush()
+}
+
+// chatML is the format of Qwen 3. It never sees its old thoughts again.
+func (s *script) chatML(ms []const Message, st Style) error {
+	for i := range ms {
+		m := &ms[i]
+		if err := s.mark("<|im_start|>"); err != nil {
+			return err
+		}
+		s.say(m.Role + "\n")
+		if err := s.parts(m); err != nil {
+			return err
+		}
+		if err := s.mark("<|im_end|>"); err != nil {
+			return err
+		}
+		s.say("\n")
+	}
+	if err := s.mark("<|im_start|>"); err != nil {
+		return err
+	}
+	s.say("assistant\n")
+	if st.Think == "off" {
+		if err := s.mark("<think>"); err != nil {
+			return err
+		}
+		s.say("\n\n")
+		if err := s.mark("</think>"); err != nil {
+			return err
+		}
+		s.say("\n\n")
+	}
+	return s.flush()
+}
+
+// qwen4 is the format of Qwen 4: it is told how much to think, and sees its
+// old thoughts.
+func (s *script) qwen4(ms []const Message, st Style) error {
+	effort := "high"
+	switch st.Think {
+	case "off", "low":
+		effort = st.Think
+	case "max":
+		effort = "xhigh"
+	}
+	turn := func(role string, m ?*const Message) error {
+		if err := s.mark("<|im_start|>"); err != nil {
+			return err
+		}
+		s.say(role + "\n")
+		if m == nil {
+			s.say("Reasoning effort is set to " + effort + ".")
+		} else if role == "assistant" {
+			if err := s.mark("<think>"); err != nil {
+				return err
+			}
+			s.say(strings.TrimSpace(m.Thought))
+			if err := s.mark("</think>"); err != nil {
+				return err
+			}
+			s.say(strings.TrimSpace(m.text()))
+		} else if err := s.parts(m); err != nil {
+			return err
+		}
+		if err := s.mark("<|im_end|>"); err != nil {
+			return err
+		}
+		s.say("\n")
+		return nil
+	}
+	if err := turn("system", nil); err != nil {
+		return err
+	}
+	for i := range ms {
+		if err := turn(ms[i].Role, &ms[i]); err != nil {
+			return err
+		}
+	}
+	if err := s.mark("<|im_start|>"); err != nil {
+		return err
+	}
+	s.say("assistant\n")
+	if err := s.mark("<think>"); err != nil {
+		return err
+	}
+	if effort == "off" {
+		return s.mark("</think>")
+	}
+	return nil
+}
+
+// Chat renders a conversation the way a model was trained to see it, up to
+// where the next reply starts.
+func (t *const Tokenizer) Chat(arch string, ms []const Message, st Style) (Chat, error) {
+	for i := range ms {
+		switch ms[i].Role {
+		case "system", "user", "assistant":
+		default:
+			return _, fmt.Errorf("token: a message from %q is not supported", ms[i].Role)
+		}
+	}
+	s := script{t: t, pic: {"<|image_start|>", "<|patch|>", "<|image_end|>"}}
+	if arch == "qwen4exp" {
+		s.pic = [3]string{"<|vision_start|>", "<|image_pad|>", "<|vision_end|>"}
+	}
+	var err error
+	if arch == "muse-glimmer" {
+		err = s.muse(ms, st)
+	} else {
+		if _, e := st.strength(); e != nil {
+			return _, e
+		}
+		if arch == "qwen4exp" {
+			err = s.qwen4(ms, st)
+		} else {
+			err = s.chatML(ms, st)
+		}
+	}
+	if err != nil {
+		return _, err
+	}
+	return move s.out, nil
+}
+
+type channel int
+
+const (
+	body    channel = iota // for the user
+	thought                // the model's reasoning
+	header                 // says which of them comes next
+)
+
+// A Listener splits the tokens of a reply into thoughts and answer.
+type Listener struct {
+	t     *const Tokenizer
+	muse  bool
+	at    channel
+	head  string
+	held  Vec[byte] // the start of a character
+	fresh bool      // white space is dropped until something else comes
+}
+
+func (t *const Tokenizer) Listen(arch string) Listener {
+	l := Listener{t: t, muse: arch == "muse-glimmer"}
+	if l.muse {
+		l.at = header
+	}
+	return l
+}
+
+// Hear takes the next token and gives what it adds to the thoughts and to the
+// answer.
+func (l *Listener) Hear(id int32) (string, string) {
+	s := l.t.Piece(id)
+	if &l.t.special[s] != nil && l.t.special[s] == id {
+		l.held.Clear()
+		switch s {
+		case "<think>":
+			l.at, l.fresh = thought, true
+		case "</think>":
+			l.at, l.fresh = body, true
+		case "<|start|>":
+			l.at, l.head = header, ""
+		case "<|message|>":
+			l.at = body
+			if strings.Contains(l.head, "to=self") {
+				l.at = thought
+			}
+		case "<|eom|>":
+			l.at, l.head = header, ""
+		}
+		return "", ""
+	}
+	if l.at == header {
+		l.head += s
+		return "", ""
+	}
+	l.held = append(l.held, Vec[byte](s)...)
+	// Whole characters only; what can never become one goes on as it is.
+	n := len(l.held)
+	for i := max(0, n-3); i < n; i++ {
+		if l.held[i] >= 0xc0 && !utf8.FullRune(l.held[i:]) {
+			n = i
+			break
+		}
+	}
+	x := string(l.held[:n])
+	l.held = Vec[byte](string(l.held[n:]))
+	if l.fresh {
+		x = strings.TrimLeft(x, "\n")
+		l.fresh = x == ""
+	}
+	if l.at == thought {
+		return x, ""
+	}
+	return "", x
 }

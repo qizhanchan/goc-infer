@@ -1,0 +1,81 @@
+package gguf
+
+import (
+	"os"
+	"testing"
+)
+
+func TestWriteThenOpen(t *testing.T) {
+	path := t.TempDir() + "/a.gguf"
+	var w Writer
+	w.Str("general.architecture", "x")
+	w.U32("x.n", 7)
+	w.F32("x.f", 0.5)
+	w.Bool("x.b", true)
+	w.Strs("x.s", [...]string{"a", "", "é"}[:])
+	w.I32s("x.i", [...]int32{-1, 5}[:])
+	w.Tensor("a", F32, 3)
+	w.Tensor("b", NVFP4, 64, 2)
+	if err := w.Create(path); err != nil {
+		t.Fatal(err)
+	}
+	a := make(Vec[byte], 12)
+	a[2], a[3] = 0x80, 0x3f // 1.0
+	if err := w.Data("b", a); err == nil {
+		t.Error("tensors out of order were accepted")
+	}
+	if err := w.Data("a", a); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Data("b", make(Vec[byte], 72)); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Str("general.architecture") != "x" || f.Int("x.n", 0) != 7 || f.Float("x.f", 0) != 0.5 || f.Int("x.b", 0) != 1 {
+		t.Error("metadata changed")
+	}
+	if s := &f.Meta["x.s"]; s == nil || len(s.Strs) != 3 || s.Strs[2] != "é" {
+		t.Error("strings changed")
+	}
+	if s := &f.Meta["x.i"]; s == nil || len(s.Nums) != 2 || s.Nums[0] != -1 {
+		t.Error("numbers changed")
+	}
+	b := f.Tensors["b"]
+	if b.Cols != 64 || b.Rows != 2 || b.Bytes != 72 || b.Off%32 != 0 || f.Float32(f.Tensors["a"].Off) != 1 {
+		t.Error("tensors changed")
+	}
+}
+
+func TestDamagedFiles(t *testing.T) {
+	path := t.TempDir() + "/a.gguf"
+	var w Writer
+	w.Str("general.architecture", "x")
+	w.Tensor("a", F32, 64)
+	if err := w.Create(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Data("a", make(Vec[byte], 256)); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for n := 0; n < len(b); n += 7 {
+		if err := os.WriteFile(path, string(b[:n]), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Open(path); err == nil {
+			t.Fatalf("a file cut at %d of %d bytes was accepted", n, len(b))
+		}
+	}
+}
