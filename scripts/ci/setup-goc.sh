@@ -2,8 +2,8 @@
 # Installs LLVM 22 and a released goc on a GitHub runner (macOS 26 arm64), and
 # puts both on the PATH of the later steps.
 set -euo pipefail
-version=0.1.1
-sum=b10172eba914868e790403e3089ba07b6e2c2c6a5c85ebf7c659fa9e308bae99
+version=0.1.4
+sum=339d13d2daacb9c763eac1a4fb484bacb745af560ff563842c8c15022baff696
 [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || { echo "goc-infer needs a Mac with Apple silicon" >&2; exit 1; }
 HOMEBREW_NO_AUTO_UPDATE=1 brew install -q llvm@22 pkgconf || brew install llvm@22 pkgconf
 llvm=$(brew --prefix llvm@22)

@@ -28,9 +28,11 @@
 
 ## 构建
 
-需要 Apple 芯片的 Mac、macOS 26 以上、带 macOS 26 SDK 的 Xcode 或命令行工具，以及 [goc](https://github.com/qizhanchan/goc) 0.1.1 以上：
+需要 Apple 芯片的 Mac、macOS 26 以上、带 macOS 26 SDK 的 Xcode 或命令行工具，以及 [goc](https://github.com/qizhanchan/goc) 0.1.4 以上：
 
 ```bash
+brew trust --formula qizhanchan/tap/goc   # 新版 Homebrew 只加载已信任的公式
+brew tap qizhanchan/tap
 brew install qizhanchan/tap/goc
 ```
 

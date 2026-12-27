@@ -28,9 +28,11 @@ Weights may be Q4_K, Q6_K, Q8_0, F32, F16, BF16 or NVFP4 (NVFP4 not for experts)
 
 ## Building
 
-You need a Mac with Apple silicon, macOS 26 or later, Xcode or its command line tools with the macOS 26 SDK, and [goc](https://github.com/qizhanchan/goc) 0.1.1 or later:
+You need a Mac with Apple silicon, macOS 26 or later, Xcode or its command line tools with the macOS 26 SDK, and [goc](https://github.com/qizhanchan/goc) 0.1.4 or later:
 
 ```bash
+brew trust --formula qizhanchan/tap/goc   # recent versions of Homebrew load only what you trust
+brew tap qizhanchan/tap
 brew install qizhanchan/tap/goc
 ```
 
